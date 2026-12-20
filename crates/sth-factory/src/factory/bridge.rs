@@ -1,33 +1,70 @@
-//! Explicit, local, read-only STH library inputs. The operator selects both
-//! the executable and the exact IDs a plan is permitted to reference.
+//! STH v1 sources. A plan authorizes either selected, versioned project
+//! entries, or a specific read-only bridge in the isolated task copy.
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SthBridge {
-    pub executable: PathBuf,
-    pub allow: Vec<String>,
+#[serde(untagged, deny_unknown_fields)]
+pub enum SthBridge {
+    Snapshot {
+        executable: PathBuf,
+        allow: Vec<String>,
+    },
+    Project {
+        project_items: BTreeMap<String, String>,
+    },
 }
 
 impl SthBridge {
+    pub(super) fn allowed(&self, id: &str) -> bool {
+        match self {
+            Self::Snapshot { allow, .. } => allow.iter().any(|a| a == id),
+            Self::Project { project_items } => project_items.contains_key(id),
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.executable.is_absolute() && self.executable.is_file(),
-            "STH bridge must be an existing absolute executable"
-        );
-        #[cfg(windows)]
-        ensure!(
-            self.executable
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-            "STH bridge must be a native executable"
-        );
-        ensure!(
-            !self.allow.is_empty()
-                && self.allow.len() <= 256
-                && self.allow.iter().all(|id| valid_id(id)),
-            "provide between 1 and 256 local STH asset IDs"
-        );
+        match self {
+            Self::Snapshot { executable, allow } => {
+                ensure!(
+                    executable.is_absolute() && super::executable(executable),
+                    "STH bridge must be an existing absolute executable"
+                );
+                #[cfg(windows)]
+                ensure!(
+                    executable
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+                    "STH bridge must be a native executable"
+                );
+                ensure!(
+                    !allow.is_empty() && allow.len() <= 256 && allow.iter().all(|id| valid_id(id)),
+                    "provide between 1 and 256 local STH asset IDs"
+                );
+            }
+            Self::Project { project_items } => {
+                ensure!(
+                    !project_items.is_empty()
+                        && project_items.len() <= 256
+                        && project_items.iter().all(|(id, hash)| valid_id(id)
+                            && hash.len() == 64
+                            && hash
+                                .bytes()
+                                .all(|v| v.is_ascii_digit() || matches!(v, b'a'..=b'f'))),
+                    "provide 1 to 256 valid STH asset IDs and lowercase SHA-256 digests"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_project(&self, repo: &Path) -> Result<()> {
+        if let Self::Project { project_items } = self {
+            let ids = project_items.keys().cloned().collect::<Vec<_>>();
+            ensure!(
+                library::pin(repo, &ids)? == *project_items,
+                "selected STH content has changed. Inspect it before preparing another plan"
+            );
+        }
         Ok(())
     }
 }
@@ -83,32 +120,50 @@ impl ContextRun<'_> {
             return Ok(Value::Null);
         }
         let bridge = self.policy.sth.as_ref().context("missing STH bridge")?;
-        let mut frames = vec![
-            json!({"jsonrpc":"2.0","id":1,"method":"handshake","params":{"protocol_version":1}}),
-        ];
-        for (i, id) in task.assets.iter().enumerate() {
-            ensure!(bridge.allow.contains(id), "unauthorized STH asset");
-            frames
-                .push(json!({"jsonrpc":"2.0","id":i+2,"method":"library.get","params":{"id":id}}));
-        }
-        let mut input = vec![];
-        for frame in frames {
-            serde_json::to_writer(&mut input, &frame)?;
-            input.push(b'\n');
-        }
-        let argv = [
-            bridge.executable.as_os_str().to_owned(),
-            "bridge".into(),
-            "--stdio".into(),
-        ];
-        let (status, stdout, _) = self.process(&argv, worktree, &input, deadline, None, None)?;
-        ensure!(status.success(), "STH bridge exited with {status}");
-        let context = responses(&stdout, &task.assets)?;
+        let context = match bridge {
+            SthBridge::Project { project_items } => {
+                library::selected(self.repo, project_items, &task.assets)?
+            }
+            SthBridge::Snapshot { executable, allow } => {
+                let mut frames = vec![
+                    json!({"jsonrpc":"2.0","id":1,"method":"handshake","params":{"protocol_version":1}}),
+                ];
+                for (i, id) in task.assets.iter().enumerate() {
+                    ensure!(allow.contains(id), "unauthorized STH asset");
+                    frames.push(
+                        json!({"jsonrpc":"2.0","id":i+2,"method":"library.get","params":{"id":id}}),
+                    );
+                }
+                let mut input = vec![];
+                for frame in frames {
+                    serde_json::to_writer(&mut input, &frame)?;
+                    input.push(b'\n');
+                }
+                let argv = [
+                    executable.as_os_str().to_owned(),
+                    "bridge".into(),
+                    "--stdio".into(),
+                ];
+                let (status, stdout, _) =
+                    self.process(&argv, worktree, &input, deadline, None, None)?;
+                ensure!(status.success(), "STH bridge exited with {status}");
+                responses(&stdout, &task.assets)?
+            }
+        };
+        let encoded = serde_json::to_vec(&context)?;
+        ensure!(
+            encoded.len() <= 3 * 1024 * 1024,
+            "combined STH references exceed 3 MiB"
+        );
+        ensure!(
+            !crate::diffscan::contains_secret(std::str::from_utf8(&encoded)?),
+            "possible credentials in an STH reference"
+        );
         // Keep only identifiers and a receipt here. The runtime input itself
         // is private and is never part of a portable review report.
         write_json(
             &folder.join("sth.json"),
-            &json!({"ids":task.assets,"sha256":digest(&serde_json::to_vec(&context)?)}),
+            &json!({"ids":task.assets,"sha256":digest(&encoded)}),
         )?;
         Ok(context)
     }

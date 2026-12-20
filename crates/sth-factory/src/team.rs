@@ -354,7 +354,7 @@ How to plan:
 Answer with your plan as one JSON object in a ```json block, after at most a few sentences of explanation in the language of the user's request:
 {{\"tasks\":[
   {{\"id\":\"change\",\"runtime\":\"agent\",\"member\":\"<member name>\",\"prompt\":\"<self-contained brief>\",\"depends_on\":[]}},
-  {{\"id\":\"check\",\"runtime\":\"command\",\"command\":\"<command name>\",\"depends_on\":[\"change\"]}}
+  {{\"id\":\"check\",\"runtime\":\"check\",\"command\":\"<command name>\",\"depends_on\":[\"change\"]}}
 ]}}
 ",
         goal = goal.trim(),
@@ -426,7 +426,7 @@ pub fn check_plan(plan: &Value, members: &[Member], policy: &Policy) -> Result<P
         serde_json::from_value(plan.clone()).context("The lead's plan has an unexpected shape")?;
     for task in &plan.tasks {
         ensure!(
-            task.runtime == "command" || (task.runtime == "agent" && task.member.is_some()),
+            task.is_check() || (task.runtime == "agent" && task.member.is_some()),
             "task {} must be a team member task or an authorized command",
             task.id
         );

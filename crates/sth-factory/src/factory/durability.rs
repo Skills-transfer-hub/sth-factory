@@ -67,7 +67,15 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub(super) struct RunLease {
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for RunLease {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly share this descriptor before exec.
+        // Explicit unlock releases the lease when the supervisor is done.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl RunLease {
@@ -83,14 +91,22 @@ impl RunLease {
             .open(&path)?;
         lock.try_lock()
             .context("another supervisor owns this run")?;
-        Ok(Self { _lock: lock })
+        Ok(Self { lock })
     }
 
     fn active(output: &Path) -> Result<bool> {
         let lock = checked_file(output, Path::new("run.lock"))?;
         let file = File::open(lock)?;
         match file.try_lock_shared() {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                // This probe owns the only handle. Windows releases the range
+                // when it closes. Some compatibility layers fail an explicit
+                // UnlockFileEx for Rust's whole-file range. Unix forks can
+                // temporarily inherit a descriptor, so unlock there first.
+                #[cfg(unix)]
+                file.unlock()?;
+                Ok(false)
+            }
             Err(TryLockError::WouldBlock) => Ok(true),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
@@ -193,6 +209,114 @@ pub(super) fn task_file(
     Ok(bytes)
 }
 
+fn prior(result: &TaskResult) -> usize {
+    result
+        .attempts
+        .saturating_sub(usize::from(result.status != "blocked"))
+}
+
+pub(super) fn seal(folder: &Path, result: &mut TaskResult) -> Result<()> {
+    let mut files: Vec<String> = [
+        "runtime.input.json",
+        "runtime.stdout",
+        "runtime.stderr",
+        "sth.json",
+        "container-control.json",
+    ]
+    .into_iter()
+    .filter(|name| fs::symlink_metadata(folder.join(name)).is_ok())
+    .map(str::to_owned)
+    .collect();
+    let pictures = folder.join("evidence");
+    if fs::symlink_metadata(&pictures).is_ok() {
+        check_directory(&pictures)?;
+        for entry in fs::read_dir(pictures)?.take(EVIDENCE_FILES + 1) {
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid evidence name"))?;
+            files.push(format!("evidence/{name}"));
+        }
+    }
+    ensure!(files.len() <= EVIDENCE_FILES + 5, "too many evidence files");
+    for file in files {
+        let bytes = read_evidence(folder, Path::new(&file), PATCH)?;
+        result.evidence_sha256.insert(file, digest(&bytes));
+    }
+    let n = prior(result);
+    if n > 0 {
+        let path = format!("attempt-{n}/result.json");
+        result.previous_sha256 = Some(digest(&read_evidence(folder, Path::new(&path), METADATA)?));
+    }
+    Ok(())
+}
+
+fn verify_history(root: &Path, task: &Task, final_result: &TaskResult) -> Result<()> {
+    let task_dir = root.join("tasks").join(&task.id);
+    check_directory(&task_dir)?;
+    let mut folder = task_dir.clone();
+    let mut result = final_result.clone();
+    for depth in 0..=5 {
+        ensure!(
+            result.evidence_sha256.len() <= EVIDENCE_FILES + 5,
+            "invalid evidence count"
+        );
+        for (file, expected) in &result.evidence_sha256 {
+            ensure!(
+                matches!(
+                    file.as_str(),
+                    "runtime.input.json"
+                        | "runtime.stdout"
+                        | "runtime.stderr"
+                        | "sth.json"
+                        | "container-control.json"
+                ) || file.starts_with("evidence/"),
+                "unknown evidence name"
+            );
+            let bytes = read_evidence(&folder, Path::new(file), PATCH)?;
+            ensure!(
+                digest(&bytes) == *expected,
+                "{}/{file} changed after execution",
+                task.id
+            );
+        }
+        if depth > 0 {
+            for (file, hash) in [
+                ("changes.patch", result.patch_sha256.as_ref()),
+                ("delta.patch", result.delta_sha256.as_ref()),
+                ("report.md", result.report_sha256.as_ref()),
+            ] {
+                if let Some(expected) = hash {
+                    let bytes = read_evidence(&folder, Path::new(file), PATCH)?;
+                    ensure!(
+                        digest(&bytes) == *expected,
+                        "archived {file} changed for {}",
+                        task.id
+                    );
+                }
+            }
+        }
+        let Some(expected) = result.previous_sha256.as_ref() else {
+            return Ok(());
+        };
+        let n = prior(&result);
+        ensure!((1..=5).contains(&n), "invalid prior attempt");
+        folder = task_dir.join(format!("attempt-{n}"));
+        let bytes = read_evidence(&folder, Path::new("result.json"), METADATA)?;
+        ensure!(
+            digest(&bytes) == *expected,
+            "archived result changed for {}",
+            task.id
+        );
+        result = serde_json::from_slice(&bytes)?;
+        ensure!(
+            result.attempts == n && result.status != "blocked",
+            "invalid archived attempt"
+        );
+    }
+    bail!("attempt history too long")
+}
+
 pub(super) fn validate_result(
     root: &Path,
     task: &Task,
@@ -240,6 +364,7 @@ pub(super) fn validate_result(
     if task.is_worker() {
         task_file(root, &task.id, "report.md", result.report_sha256.as_deref())?;
     }
+    verify_history(root, task, result)?;
     Ok(())
 }
 
@@ -248,6 +373,10 @@ pub(super) fn validate_result(
 pub fn verify_run(root: &Path) -> Result<RunSummary> {
     let (plan, policy, setup) = stored_config(root)?;
     let summary: RunSummary = read_json(&root.join("summary.json"))?;
+    ensure!(
+        policy.max_attempts <= 5 && plan.tasks.len() <= 1000,
+        "invalid verification budget"
+    );
     ensure!(
         summary.base.as_ref() == Some(&setup.base),
         "summary refers to a different base"
@@ -265,7 +394,11 @@ pub fn verify_run(root: &Path) -> Result<RunSummary> {
             .tasks
             .get(&task.id)
             .context("task missing from summary")?;
-        let saved: TaskResult = read_json(&root.join("tasks").join(&task.id).join("result.json"))?;
+        let saved: TaskResult = serde_json::from_slice(&read_evidence(
+            root,
+            &Path::new("tasks").join(&task.id).join("result.json"),
+            METADATA,
+        )?)?;
         ensure!(
             serde_json::to_value(&saved)? == serde_json::to_value(result)?
                 && saved.attempts <= policy.max_attempts,
@@ -274,8 +407,11 @@ pub fn verify_run(root: &Path) -> Result<RunSummary> {
         );
         if saved.status == "succeeded" {
             validate_result(root, task, &saved, &seen)?;
-        } else if let Some(hash) = saved.report_sha256.as_deref() {
-            task_file(root, &task.id, "report.md", Some(hash))?;
+        } else {
+            if let Some(hash) = saved.report_sha256.as_deref() {
+                task_file(root, &task.id, "report.md", Some(hash))?;
+            }
+            verify_history(root, task, &saved)?;
         }
         ensure!(
             seen.insert(task.id.clone(), saved).is_none(),

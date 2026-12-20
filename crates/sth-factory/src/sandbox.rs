@@ -6,7 +6,7 @@
 //!
 //! - Linux: bubblewrap. The whole system is read-only, the operator's home and the run
 //!   folder are replaced by empty folders, `/tmp` is private, the network is cut.
-//! - macOS: `sandbox-exec`. Writes are refused outside the task and `/tmp`, the contents
+//! - macOS: `sandbox-exec`. Writes are refused outside the task and its private temp directory, the contents
 //!   of the operator's home and of the run folder cannot be read, the network is cut.
 //!
 //! In both cases only the task's worktree and private home stay writable; the run's Git
@@ -24,7 +24,12 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {
     Local,
-    Sandbox { network: bool },
+    #[cfg(unix)]
+    Container,
+    Sandbox {
+        network: bool,
+        harness_network: bool,
+    },
 }
 
 pub fn isolation(value: Option<&Value>) -> Result<Isolation> {
@@ -37,12 +42,19 @@ pub fn isolation(value: Option<&Value>) -> Result<Isolation> {
     match object.get("backend").and_then(Value::as_str) {
         None if object.is_empty() => Ok(Isolation::Local),
         Some("local") if object.len() == 1 => Ok(Isolation::Local),
+        #[cfg(unix)]
+        Some("container") => {
+            crate::factory::container::Settings::parse(value)?;
+            Ok(Isolation::Container)
+        }
+        #[cfg(not(unix))]
+        Some("container") => bail!("container isolation needs a local Unix Docker socket"),
         Some("sandbox") => {
             ensure!(
                 object
                     .keys()
-                    .all(|key| key == "backend" || key == "network"),
-                "the sandbox accepts only the backend and network options"
+                    .all(|key| matches!(key.as_str(), "backend" | "network" | "harness_network")),
+                "unknown sandbox option"
             );
             let network = match object.get("network") {
                 None => false,
@@ -53,7 +65,15 @@ pub fn isolation(value: Option<&Value>) -> Result<Isolation> {
                 cfg!(any(target_os = "linux", target_os = "macos")),
                 "the check sandbox exists on Linux and macOS only; use the local backend here"
             );
-            Ok(Isolation::Sandbox { network })
+            let harness_network = match object.get("harness_network") {
+                None => network,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => bail!("harness_network must be true or false"),
+            };
+            Ok(Isolation::Sandbox {
+                network,
+                harness_network,
+            })
         }
         _ => bail!(
             "requested isolation is not available: use {{\"backend\":\"local\"}} or {{\"backend\":\"sandbox\"}}"
@@ -82,23 +102,33 @@ pub struct Confinement<'a> {
 pub struct Sandbox {
     program: PathBuf,
     network: bool,
+    harness_network: bool,
 }
 
 impl Sandbox {
-    /// The sandbox requested by a policy, or `None` for local execution. Fails before any
+    /// The OS sandbox, or `None` for local execution or the separate container backend. Fails before any
     /// task starts when the sandbox program is missing.
     pub fn for_policy(isolation_field: Option<&Value>) -> Result<Option<Self>> {
-        let Isolation::Sandbox { network } = isolation(isolation_field)? else {
+        let Isolation::Sandbox {
+            network,
+            harness_network,
+        } = isolation(isolation_field)?
+        else {
             return Ok(None);
         };
         Ok(Some(Self {
             program: program()?,
             network,
+            harness_network,
         }))
     }
 
     pub fn network(&self) -> bool {
         self.network
+    }
+
+    pub fn harness_network(&self) -> bool {
+        self.harness_network
     }
 
     /// The command line that runs `argv` inside the sandbox.
@@ -240,7 +270,7 @@ pub fn seatbelt_profile(confinement: &Confinement, argv: &[OsString]) -> String 
     }
     profile.push_str("(deny file-write*)\n");
     profile.push_str(&format!(
-        "(allow file-write* {} (subpath \"/private/tmp\") (subpath \"/dev\"))\n",
+        "(allow file-write* {} (literal \"/dev/null\"))\n",
         subpaths(&[confinement.worktree, confinement.home])
     ));
     let mut hidden = vec![confinement.run];
@@ -295,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_names_local_or_sandbox_and_nothing_else() {
+    fn policy_rejects_unrecognized_options_and_unpinned_containers() {
         assert_eq!(isolation(None).unwrap(), Isolation::Local);
         assert_eq!(isolation(Some(&json!({}))).unwrap(), Isolation::Local);
         assert_eq!(
@@ -314,8 +344,27 @@ mod tests {
         let sandbox = isolation(Some(&json!({"backend":"sandbox"})));
         let open = isolation(Some(&json!({"backend":"sandbox","network":true})));
         if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert_eq!(sandbox.unwrap(), Isolation::Sandbox { network: false });
-            assert_eq!(open.unwrap(), Isolation::Sandbox { network: true });
+            assert_eq!(
+                sandbox.unwrap(),
+                Isolation::Sandbox {
+                    network: false,
+                    harness_network: false
+                }
+            );
+            assert_eq!(
+                open.unwrap(),
+                Isolation::Sandbox {
+                    network: true,
+                    harness_network: true
+                }
+            );
+            assert_eq!(
+                isolation(Some(&json!({"backend":"sandbox","harness_network":true}))).unwrap(),
+                Isolation::Sandbox {
+                    network: false,
+                    harness_network: true
+                }
+            );
         } else {
             assert!(sandbox.is_err() && open.is_err());
         }
@@ -397,6 +446,7 @@ mod tests {
         assert_eq!(lines[3], "(deny file-write*)");
         assert!(lines[4].starts_with("(allow file-write* (subpath \""));
         assert!(lines[4].contains(&quoted(confinement.worktree)));
+        assert!(!lines[4].contains("(subpath \"/private/tmp\")"));
         assert!(lines[5].starts_with("(deny file-read-data"));
         assert!(lines[5].contains(&quoted(&odd)));
         assert!(lines[6].starts_with("(allow file-read-data"));

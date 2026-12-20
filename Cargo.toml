@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sth-factory", "crates/sth-dsh"]
+members = ["crates/sth-factory", "crates/sth-dsh", "crates/sth-factory-cli"]
 resolver = "3"
 
 [workspace.package]

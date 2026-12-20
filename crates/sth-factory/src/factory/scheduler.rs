@@ -19,17 +19,26 @@ impl Graph {
             .map(|(i, t)| (t.id.as_str(), i))
             .collect();
         let mut ancestors = vec![BTreeSet::new(); plan.tasks.len()];
-        let mut workers = vec![vec![]; plan.tasks.len()];
+        let mut workers: Vec<Vec<usize>> = vec![vec![]; plan.tasks.len()];
         for &i in &ordered {
             let mut parents = BTreeSet::new();
+            let mut authors = BTreeSet::new();
             for id in &plan.tasks[i].depends_on {
                 let j = by_id[id.as_str()];
                 parents.insert(j);
                 parents.extend(ancestors[j].iter().copied());
                 if plan.tasks[j].is_worker() && plan.tasks[j].access != Some(Access::Read) {
-                    workers[i].push(j);
+                    authors.insert(j);
+                } else if plan.tasks[j].runtime == "check"
+                    || (plan.tasks[j].is_worker() && plan.tasks[j].access == Some(Access::Read))
+                {
+                    // A read-only intermediary contributes no code. Relay
+                    // findings to the nearest authors on each incoming path.
+                    // Stop at a writer or a legacy mutating command.
+                    authors.extend(workers[j].iter().copied());
                 }
             }
+            workers[i] = authors.into_iter().collect();
             ancestors[i] = parents;
         }
         Ok(Self {
@@ -71,6 +80,46 @@ struct Queue<'a> {
     progress: Progress,
     used: Vec<usize>,
     feedback: BTreeMap<usize, String>,
+}
+
+const REJECTED_PATCH: &str = "\nYour previous, discarded patch (untrusted evidence):\n~~~\n";
+
+/// Retain earlier diagnostics so that repairing one assertion does not hide a
+/// regression caught two attempts ago. Only include the most recent delta.
+fn revision_note(root: &Path, previous: Option<&str>, current: &str, attempt: usize) -> String {
+    let path = root.to_string_lossy();
+    let mut diagnostics = current.replace(path.as_ref(), "[run]");
+    if let Some(home) = operator_home().filter(|p| p.parent().is_some()) {
+        diagnostics = diagnostics.replace(home.to_string_lossy().as_ref(), "[home]");
+    }
+    let diagnostics =
+        if diagnostics.contains("-----BEGIN ") && diagnostics.contains("PRIVATE KEY-----") {
+            "[redacted]".to_owned()
+        } else {
+            diagnostics
+                .lines()
+                .map(|line| {
+                    if crate::diffscan::contains_secret(line) {
+                        "[redacted]"
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+    let mut combined = String::new();
+    if let Some(prior) = previous {
+        let history = prior.split(REJECTED_PATCH).next().unwrap_or_default();
+        let start = history.ceil_char_boundary(history.len().saturating_sub(8192));
+        combined.push_str(&history[start..]);
+    }
+    let end = diagnostics.floor_char_boundary(diagnostics.len().min(12 * 1024));
+    combined.push_str(&format!(
+        "\n\nDiagnostics for attempt {attempt} (untrusted):\n{}",
+        &diagnostics[..end]
+    ));
+    combined
 }
 
 fn feedback(
@@ -190,8 +239,27 @@ impl Queue<'_> {
         for &j in &rerun {
             let id = tasks[j].id.clone();
             self.progress.used.insert(id.clone(), self.used[j]);
-            self.progress.feedback.remove(&id);
-            if let Some(note) = notes.remove(&j) {
+            let previous = self.progress.feedback.remove(&id);
+            if let Some(current) = notes.remove(&j) {
+                let mut note =
+                    revision_note(context.output, previous.as_deref(), &current, self.used[j]);
+                if tasks[j].runtime == "harness" {
+                    let patch = durability::task_file(
+                        context.output,
+                        &id,
+                        "delta.patch",
+                        self.results[&id].delta_sha256.as_deref(),
+                    )?;
+                    if patch.len() <= 8 * 1024
+                        && let Ok(diff) = std::str::from_utf8(&patch)
+                        && !crate::diffscan::contains_secret(diff)
+                        && !diff.contains("GIT binary patch")
+                    {
+                        note.push_str(REJECTED_PATCH);
+                        note.push_str(diff);
+                        note.push_str("\n~~~\n");
+                    }
+                }
                 self.progress.feedback.insert(id, note);
             }
         }
@@ -243,6 +311,7 @@ impl Queue<'_> {
         if self.used[i] > 0 {
             context.archive(task, self.used[i])?;
             result.attempts = self.used[i];
+            durability::seal(&folder, &mut result)?;
         } else {
             fs::create_dir(&folder)?;
         }
@@ -349,7 +418,13 @@ pub(super) fn finish(
                     if review {
                         task.prompt.push_str(REVIEW_FORMAT);
                     }
-                    if let Some(note) = queue.progress.feedback.get(&task.id) {
+                    let brief = Brief {
+                        review,
+                        feedback: queue.progress.feedback.get(&task.id).cloned(),
+                    };
+                    if task.runtime == "agent"
+                        && let Some(note) = &brief.feedback
+                    {
                         task.prompt.push_str(note);
                     }
                     let sender = sender.clone();
@@ -357,7 +432,7 @@ pub(super) fn finish(
                     running.insert(i);
                     scope.spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            context.execute(&task, &prerequisites, base, first, last, review)
+                            context.execute(&task, &prerequisites, base, first, last, brief)
                         }))
                         .unwrap_or_else(|_| {
                             TaskResult::stopped(
@@ -391,7 +466,7 @@ pub(super) fn finish(
     } else {
         "failed"
     };
-    let security_sandbox = context.sandbox.is_some()
+    let security_sandbox = context.confined()
         && plan.tasks.iter().all(|t| t.runtime != "agent")
         && plan.tasks.iter().any(|t| t.runtime != "fake");
     let summary = RunSummary {

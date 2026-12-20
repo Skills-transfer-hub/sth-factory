@@ -26,7 +26,11 @@ use std::{
 };
 
 mod bridge;
+#[cfg(unix)]
+pub(crate) mod container;
 mod durability;
+pub mod library;
+pub mod local;
 mod scheduler;
 pub use bridge::SthBridge;
 use durability::{Progress, RunLease, check_directory, digest, read_json, stored_config};
@@ -100,9 +104,92 @@ impl Default for Policy {
     }
 }
 
+pub fn executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolve detected project checks identically in a terminal and a GUI.
+/// Keep the original executable name so rustup and other shims still work.
+/// Discard relative PATH entries and never delegate to a batch file.
+pub fn resolve_test_command(command: &[String]) -> Option<Vec<String>> {
+    let (name, args) = command.split_first()?;
+    if !valid_id(name) {
+        return None;
+    }
+    let folders: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    // Finder launches without the shell's Homebrew or rustup path.
+    #[cfg(target_os = "macos")]
+    let folders = {
+        let mut folders = folders;
+        folders.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+        if let Some(home) = operator_home() {
+            folders.extend([home.join(".cargo/bin"), home.join(".local/bin")]);
+        }
+        folders
+    };
+    let find = |name: &str| {
+        let program = format!("{name}{}", env::consts::EXE_SUFFIX);
+        folders
+            .iter()
+            .map(|dir| dir.join(&program))
+            .find(|path| executable(path))
+    };
+    let mut argv = vec![];
+    let program = find(name).or_else(|| {
+        if cfg!(windows) && name == "python3" {
+            find("python")
+        } else {
+            None
+        }
+    });
+    #[cfg(windows)]
+    if name == "npm" && program.is_none() {
+        let node = find("node")?;
+        let npm = node.parent()?.join("node_modules/npm/bin/npm-cli.js");
+        if !npm.is_file() {
+            return None;
+        }
+        argv.extend([node.to_str()?.to_owned(), npm.to_str()?.to_owned()]);
+        argv.extend_from_slice(args);
+        return Some(argv);
+    }
+    let program = program?;
+    #[cfg(unix)]
+    {
+        let folder = program.parent()?.to_str()?;
+        argv.extend([
+            "/usr/bin/env".to_owned(),
+            format!("PATH={folder}:/usr/bin:/bin:/usr/sbin:/sbin"),
+        ]);
+    }
+    argv.push(program.to_str()?.to_owned());
+    argv.extend_from_slice(args);
+    Some(argv)
+}
+
 pub fn test_command(root: &Path) -> Option<Vec<String>> {
     let has = |name: &str| root.join(name).is_file();
-    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+    let read = |name: &str| {
+        read_evidence(root, Path::new(name), 2 * 1024 * 1024)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    };
     let script = serde_json::from_str::<Value>(&read("package.json"))
         .ok()
         .and_then(|package| package["scripts"]["test"].as_str().map(str::to_owned))
@@ -167,15 +254,25 @@ fn loose_python_tests(root: &Path) -> Option<Vec<String>> {
                 .is_some_and(|stem| stem.starts_with("test_") || stem.ends_with("_test"))
         })
         .map(|name| {
-            let text = fs::read_to_string(root.join(&name)).unwrap_or_default();
-            (name, text)
+            let bytes = read_evidence(root, Path::new(&name), 2 * 1024 * 1024).ok()?;
+            Some((name, String::from_utf8(bytes).ok()?))
         })
-        .collect();
+        .collect::<Option<_>>()?;
     files.sort();
-    let command: Vec<&str> = if files.iter().any(|(_, text)| text.contains("unittest")) {
-        vec!["python3", "-m", "unittest"]
-    } else if files.iter().any(|(_, text)| text.contains("def test_")) {
+    if files.iter().any(|(name, _)| name.starts_with('-')) {
+        return None;
+    }
+    let command: Vec<&str> = if files
+        .iter()
+        .any(|(_, text)| text.contains("def test_") && !text.contains("unittest"))
+    {
         vec!["python3", "-m", "pytest"]
+    } else if files.iter().any(|(_, text)| text.contains("unittest")) {
+        // unittest discovery silently skips *_test.py. Give it all the
+        // detected names to make missing imports and failures visible.
+        let mut args = vec!["python3", "-m", "unittest"];
+        args.extend(files.iter().map(|(name, _)| name.as_str()));
+        args
     } else if let [(name, _)] = files.as_slice() {
         vec!["python3", name]
     } else {
@@ -208,6 +305,12 @@ pub struct TaskResult {
     pub inputs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_sha256: Option<String>,
+    /// Relative to the attempt. Logs, the exact request and picture evidence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub evidence_sha256: BTreeMap<String, String>,
+    /// Links this result to its predecessor, including rejected attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_sha256: Option<String>,
     pub duration_seconds: f64,
     pub error: Option<String>,
     #[serde(default)]
@@ -229,6 +332,8 @@ impl TaskResult {
             delta_sha256: None,
             inputs: BTreeMap::new(),
             report_sha256: None,
+            evidence_sha256: BTreeMap::new(),
+            previous_sha256: None,
             duration_seconds: 0.0,
             error,
             attempts: 0,
@@ -290,6 +395,14 @@ impl Task {
     }
 }
 
+/// Check the requested execution boundary without running any project code.
+pub fn check_environment(policy: &Policy) -> Result<()> {
+    Sandbox::for_policy(policy.isolation.as_ref())?;
+    #[cfg(unix)]
+    container::Docker::for_policy(policy)?;
+    Ok(())
+}
+
 pub fn validate(plan: &Plan, policy: &Policy) -> Result<()> {
     ensure!(
         (1..=1000).contains(&policy.max_tasks),
@@ -314,6 +427,18 @@ pub fn validate(plan: &Plan, policy: &Policy) -> Result<()> {
         );
     }
     crate::sandbox::isolation(policy.isolation.as_ref())?;
+    if policy
+        .isolation
+        .as_ref()
+        .is_some_and(|v| v["backend"] == "container")
+    {
+        ensure!(
+            plan.tasks
+                .iter()
+                .all(|task| task.is_check() || task.runtime == "harness"),
+            "container isolation is only available to check, command and harness tasks"
+        );
+    }
     ensure!(
         !plan.tasks.is_empty() && plan.tasks.len() <= policy.max_tasks,
         "task count outside operator budget"
@@ -393,15 +518,24 @@ pub fn validate(plan: &Plan, policy: &Policy) -> Result<()> {
             task.id
         );
         ensure!(
-            (task.runtime == "agent" || task.member.is_none())
-                && (task.is_worker() || task.access.is_none()),
-            "task {} names a team member or access without the agent runtime",
+            task.runtime == "agent" || task.member.is_none(),
+            "task {} names a team member without the agent runtime",
+            task.id
+        );
+        ensure!(
+            task.is_worker() || task.access.is_none(),
+            "task {} requires the agent or harness runtime for access",
             task.id
         );
         if task.is_worker() {
             ensure!(
                 !task.prompt.trim().is_empty() && !task.prompt.contains('\0'),
-                "agent task {} needs a prompt",
+                "worker task {} needs a prompt",
+                task.id
+            );
+            ensure!(
+                !crate::diffscan::contains_secret(&task.prompt),
+                "remove potential credentials from the prompt of task {}",
                 task.id
             );
         }
@@ -413,7 +547,8 @@ pub fn validate(plan: &Plan, policy: &Policy) -> Result<()> {
             ensure!(
                 task.runtime != "fake"
                     && task.assets.len() <= 16
-                    && task.assets.iter().all(|asset| bridge.allow.contains(asset)),
+                    && task.assets.iter().collect::<HashSet<_>>().len() == task.assets.len()
+                    && task.assets.iter().all(|asset| bridge.allowed(asset)),
                 "STH asset not authorized for task {}",
                 task.id
             );
@@ -642,7 +777,13 @@ impl Journal {
     }
 }
 
+struct Brief {
+    review: bool,
+    feedback: Option<String>,
+}
+
 struct ContextRun<'a> {
+    repo: &'a Path,
     policy: &'a Policy,
     output: &'a Path,
     git: PathBuf,
@@ -654,6 +795,18 @@ struct ContextRun<'a> {
     journal: Journal,
     worktrees: Mutex<()>,
     sandbox: Option<Sandbox>,
+    #[cfg(unix)]
+    docker: Option<container::Docker>,
+}
+
+impl ContextRun<'_> {
+    fn confined(&self) -> bool {
+        #[cfg(unix)]
+        if self.docker.is_some() {
+            return true;
+        }
+        self.sandbox.is_some()
+    }
 }
 
 struct ManagedChild(Box<dyn ChildWrapper>);
@@ -749,14 +902,26 @@ impl ContextRun<'_> {
     }
 
     fn isolated_environment(&self, command: &mut Command, home: &Path) -> Result<()> {
+        // Canonical Windows paths start with \\?\. Shells and toolchains
+        // parse environment variables as ordinary drive or UNC paths.
+        #[cfg(windows)]
+        let home = PathBuf::from(crate::git::path_arg(home)?);
+        let scratch = home.join("tmp");
+        fs::create_dir_all(&scratch)?;
         command
-            .env("HOME", home)
-            .env("USERPROFILE", home)
+            .env("HOME", home.as_os_str())
+            .env("USERPROFILE", home.as_os_str())
+            .env("TMPDIR", &scratch)
+            .env("TMP", &scratch)
+            .env("TEMP", &scratch)
             .env("LANG", "C.UTF-8")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", null_device())
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_TEMPLATE_DIR", self.home.join("empty-template"))
+            .env(
+                "GIT_TEMPLATE_DIR",
+                crate::git::path_arg(&self.home.join("empty-template"))?,
+            )
             .env("GIT_AUTHOR_NAME", "STH Factory")
             .env("GIT_AUTHOR_EMAIL", "factory@example.invalid")
             .env("GIT_COMMITTER_NAME", "STH Factory")
@@ -770,10 +935,14 @@ impl ContextRun<'_> {
         #[cfg(windows)]
         {
             let system = env::var_os("SystemRoot").context("SystemRoot missing")?;
+            let sys32 = Path::new(&system).join("System32");
+            let program = Path::new(command.get_program());
+            let parent = program.parent().filter(|dir| dir.is_absolute());
+            let path = env::join_paths(parent.into_iter().chain([sys32.as_path()]))?;
             command
                 .env("SystemRoot", &system)
                 .env("WINDIR", &system)
-                .env("PATH", Path::new(&system).join("System32"));
+                .env("PATH", path);
         }
         Ok(())
     }
@@ -843,7 +1012,7 @@ impl ContextRun<'_> {
             OsString::from("-c"),
             OsString::from(format!(
                 "core.hooksPath={}",
-                self.home.join("empty-template").display()
+                crate::git::path_arg(&self.home.join("empty-template"))?
             )),
         ]);
         argv.extend(
@@ -991,7 +1160,7 @@ impl ContextRun<'_> {
         base: &str,
         first: usize,
         last: usize,
-        review: bool,
+        brief: Brief,
     ) -> TaskResult {
         let started = Instant::now();
         let folder = self.output.join("tasks").join(&task.id);
@@ -1040,14 +1209,23 @@ impl ContextRun<'_> {
                 ));
                 break;
             }
-            result = self.attempt_once(task, ancestors, base, attempt, review);
+            result = self.attempt_once(task, ancestors, base, attempt, &brief);
             result.attempts = attempt;
+            if let Err(error) = durability::seal(&folder, &mut result) {
+                result.status = "failed".into();
+                result.error = Some(format!("cannot record evidence: {error:#}"));
+                break;
+            }
             let retry = result.status == "failed"
                 && !result.no_retry
                 && attempt < last
                 && !self.cancel.load(Ordering::Relaxed)
                 && Instant::now() < self.deadline;
             if !retry {
+                break;
+            }
+            if let Err(error) = write_json(&folder.join("result.json"), &result) {
+                result.error = Some(format!("cannot record rejected attempt: {error:#}"));
                 break;
             }
         }
@@ -1072,8 +1250,9 @@ impl ContextRun<'_> {
         ancestors: &[(String, String)],
         base: &str,
         attempt: usize,
-        review: bool,
+        brief: &Brief,
     ) -> TaskResult {
+        let review = brief.review;
         let started = Instant::now();
         let deadline = self
             .deadline
@@ -1196,9 +1375,15 @@ impl ContextRun<'_> {
                 let report = final_message(agent.profile.provider, &stdout);
                 self.record_report(&mut result, &folder, &worktree, &report, review)?;
             } else {
-                let request = serde_json::to_vec(
-                    &json!({"protocol_version":1,"task":task,"sth":context,"trust":TRUST}),
-                )?;
+                let mut payload =
+                    json!({"protocol_version":1,"task":task,"sth":context,"trust":TRUST});
+                if task.runtime == "harness" {
+                    payload["task"]["attempt"] = json!(attempt);
+                    if let Some(feedback) = &brief.feedback {
+                        payload["task"]["feedback"] = json!(feedback);
+                    }
+                }
+                let request = serde_json::to_vec(&payload)?;
                 ensure!(
                     request.len() <= 4 * 1024 * 1024,
                     "runtime request exceeds 4 MiB"
@@ -1215,10 +1400,22 @@ impl ContextRun<'_> {
                 if let Some(sandbox) = &self.sandbox {
                     let home = folder.join("home");
                     fs::create_dir_all(&home)?;
-                    let readable: Vec<PathBuf> = operator_toolchains()
-                        .into_iter()
-                        .map(|(_, path)| path)
-                        .collect();
+                    let mut readable = Vec::new();
+                    for (key, path) in operator_toolchains() {
+                        // Never grant the whole Cargo home to a check. It can
+                        // also hold registry credentials and private config.
+                        if key == "CARGO_HOME" {
+                            readable.extend(
+                                ["bin", "registry", "git"]
+                                    .map(|name| path.join(name))
+                                    .into_iter()
+                                    .filter(|path| path.is_dir()),
+                            );
+                        } else if path.parent().is_some() && operator_home().as_ref() != Some(&path)
+                        {
+                            readable.push(path);
+                        }
+                    }
                     let operator = operator_home();
                     argv = sandbox.wrap(
                         &argv,
@@ -1229,13 +1426,27 @@ impl ContextRun<'_> {
                             repository: &self.output.join("repository.git"),
                             operator_home: operator.as_deref(),
                             readable: &readable,
-                            network: sandbox.network(),
+                            network: if task.runtime == "harness" {
+                                sandbox.harness_network()
+                            } else {
+                                sandbox.network()
+                            },
                         },
                     );
                     result.security_sandbox = true;
                 }
-                let (status, stdout, stderr) =
-                    self.process(&argv, &worktree, &request, deadline, Some(&folder), None)?;
+                let local =
+                    || self.process(&argv, &worktree, &request, deadline, Some(&folder), None);
+                #[cfg(unix)]
+                let outcome = if let Some(docker) = &self.docker {
+                    result.security_sandbox = true;
+                    docker.execute(self, &argv, &worktree, &folder, &request, deadline)?
+                } else {
+                    local()?
+                };
+                #[cfg(not(unix))]
+                let outcome = local()?;
+                let (status, stdout, stderr) = outcome;
                 if !status.success() {
                     result.check_failed = task.is_check();
                     bail!(
@@ -1411,6 +1622,12 @@ pub fn resume(
     validate(&plan, &policy)?;
     check_agents(&plan, &controls.agents)?;
     let sandbox = Sandbox::for_policy(policy.isolation.as_ref())?;
+    #[cfg(unix)]
+    let docker = container::Docker::for_policy(&policy)?;
+    #[cfg(unix)]
+    if let Some(engine) = docker.as_ref() {
+        engine.recover(&output, &plan)?;
+    }
     let elapsed = durability::timestamp()? - setup.started_at;
     ensure!(
         elapsed >= 0.0 && elapsed < policy.run_timeout,
@@ -1418,6 +1635,9 @@ pub fn resume(
     );
     let deadline = Instant::now() + Duration::from_secs_f64(policy.run_timeout - elapsed);
     let repo = fs::canonicalize(&setup.repo).context("source repository does not exist")?;
+    if let Some(bridge) = &policy.sth {
+        bridge.check_project(&repo)?;
+    }
     ensure!(
         repo == setup.repo && !output.starts_with(&repo),
         "source path changed"
@@ -1430,6 +1650,7 @@ pub fn resume(
     }
     durability::regular(&output.join("events.jsonl"))?;
     let context = ContextRun {
+        repo: &repo,
         policy: &policy,
         output: &output,
         git: git_binary()?,
@@ -1448,6 +1669,8 @@ pub fn resume(
         },
         worktrees: Mutex::new(()),
         sandbox,
+        #[cfg(unix)]
+        docker,
     };
     ensure!(
         context.fingerprint(&repo)? == before,
@@ -1540,7 +1763,12 @@ pub fn run_controlled(
     validate(&plan, &policy)?;
     check_agents(&plan, &controls.agents)?;
     let sandbox = Sandbox::for_policy(policy.isolation.as_ref())?;
+    #[cfg(unix)]
+    let docker = container::Docker::for_policy(&policy)?;
     let repo = fs::canonicalize(repo).context("source repository does not exist")?;
+    if let Some(bridge) = &policy.sth {
+        bridge.check_project(&repo)?;
+    }
     let output = if output.is_absolute() {
         output.to_path_buf()
     } else {
@@ -1559,12 +1787,13 @@ pub fn run_controlled(
         "run output already exists or is inaccessible; nothing overwritten"
     );
     let git = git_binary()?;
-    fs::create_dir(&output)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&output, fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&output)?;
     }
+    #[cfg(not(unix))]
+    fs::create_dir(&output)?;
     let _lease = RunLease::acquire(&output, true)?;
     let started_at = durability::timestamp()?;
     fs::create_dir(output.join("tasks"))?;
@@ -1578,6 +1807,7 @@ pub fn run_controlled(
     let progress = Progress::default();
     progress.save(&output)?;
     let context = ContextRun {
+        repo: &repo,
         policy: &policy,
         output: &output,
         git,
@@ -1592,6 +1822,8 @@ pub fn run_controlled(
         },
         worktrees: Mutex::new(()),
         sandbox,
+        #[cfg(unix)]
+        docker,
     };
     context
         .journal

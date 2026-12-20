@@ -447,10 +447,20 @@ fn worker_fixture() {
             }
         }
         "environment" => {
-            let seen: BTreeMap<&str, Option<String>> = ["HOME", "RUSTUP_HOME", "CARGO_HOME"]
-                .into_iter()
-                .map(|name| (name, std::env::var(name).ok()))
-                .collect();
+            let seen: BTreeMap<&str, Option<String>> = [
+                "HOME",
+                "RUSTUP_HOME",
+                "CARGO_HOME",
+                "USERPROFILE",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "GIT_TEMPLATE_DIR",
+                "STH_USER_CONFIG_DIR",
+            ]
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect();
             fs::write(
                 Path::new(mode["shared"].as_str().unwrap()).join("environment.json"),
                 serde_json::to_vec(&seen).unwrap(),
@@ -463,6 +473,7 @@ fn worker_fixture() {
             let report = json!({
                 "network": std::net::TcpStream::connect(mode["listener"].as_str().unwrap()).is_ok(),
                 "wrote_outside": fs::write(&escaped, "out").is_ok(),
+                "private_scratch": tempfile::tempfile().is_ok(),
                 "read_run": fs::read(mode["run_file"].as_str().unwrap()).is_ok(),
                 "home_entries": fs::read_dir(home).ok().map(|entries| entries
                     .flatten()
@@ -507,6 +518,24 @@ fn checks_reuse_the_operator_rust_toolchains_instead_of_downloading_them_again()
     assert_eq!(summary.status, "succeeded", "{summary:?}");
     let seen: BTreeMap<String, Option<String>> =
         serde_json::from_slice(&fs::read(shared.join("environment.json")).unwrap()).unwrap();
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "GIT_TEMPLATE_DIR",
+        "STH_USER_CONFIG_DIR",
+    ] {
+        let path = seen[key].as_ref().unwrap();
+        assert!(Path::new(path).is_absolute());
+        assert!(
+            !path.starts_with(r"\\?\"),
+            "{key} must be readable by external tools"
+        );
+    }
+    assert_eq!(seen["TMP"], seen["TEMP"]);
+    assert_eq!(seen["TMPDIR"], seen["TEMP"]);
     let home = directories::BaseDirs::new()
         .unwrap()
         .home_dir()
@@ -606,6 +635,7 @@ fn sandboxed_checks_keep_their_worktree_and_reach_nothing_else() {
     )
     .unwrap();
     assert_eq!(report["network"], false, "{report}");
+    assert_eq!(report["private_scratch"], true, "{report}");
     assert_eq!(report["read_run"], false, "{report}");
     assert!(
         !shared.join("escaped").exists(),
@@ -1661,7 +1691,22 @@ fn a_python_project_without_configuration_runs_its_own_test_files() {
         "import unittest\n\nclass Prix(unittest.TestCase):\n    def test_ttc(self):\n        pass\n",
     )
     .unwrap();
-    assert_eq!(detected().as_deref(), Some("python3 -m unittest"));
+    assert_eq!(
+        detected().as_deref(),
+        Some("python3 -m pytest"),
+        "mixed suites need a runner that can see both kinds of tests"
+    );
+    fs::remove_file(root.join("test_cas.py")).unwrap();
+    assert_eq!(
+        detected().as_deref(),
+        Some("python3 -m unittest test_prix.py test_unitaire.py tva_test.py")
+    );
+    fs::write(root.join("-bad_test.py"), "assert False").unwrap();
+    assert_eq!(
+        detected(),
+        None,
+        "file names cannot supply command-line options"
+    );
     fs::write(root.join("Makefile"), "test:\n\tpython3 test_prix.py\n").unwrap();
     assert_eq!(
         detected().as_deref(),
@@ -1867,7 +1912,14 @@ fn a_supervisor_lease_and_the_original_wall_clock_budget_survive_restart() {
             .to_string()
             .contains("supervisor")
     );
+    // Explicitly release before resuming. A concurrently spawned Git process
+    // may share the descriptor until exec on Unix.
+    #[cfg(unix)]
+    lease.unlock().unwrap();
     drop(lease);
+    for _ in 0..2 {
+        assert!(!factory::inspect_run(&output).unwrap().supervisor_active);
+    }
     let path = output.join("base.json");
     let mut setup: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     setup["started_at"] = json!(1.0);
@@ -2027,4 +2079,189 @@ fn a_runtime_retry_cannot_also_grant_an_extra_feedback_round() {
     assert_eq!(summary.tasks["test"].attempts, 1);
     assert_eq!(summary.tasks["change"].attempts, 2);
     assert!(!output.join("tasks/change/attempt-2").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_review_downstream_of_a_read_only_check_still_requires_a_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let out = dir.path().join("through-check");
+    let plan=serde_json::from_value(json!({"tasks":[
+        {"id":"edit","runtime":"harness","access":"edit","command":"write","prompt":"update the file"},
+        {"id":"lint","runtime":"check","command":"lint","depends_on":["edit"]},
+        {"id":"review","runtime":"harness","access":"read","command":"reader","prompt":"check it","depends_on":["lint"]},
+        {"id":"test","runtime":"check","command":"check","depends_on":["review"]}
+    ]})).unwrap();
+    let policy=Policy{
+        workers:2,max_attempts:2,
+        harnesses:[
+            ("write".into(),shell(r#"if grep -q 'revise_draft'; then echo final > item; else echo draft > item; fi; echo 'updated'"#)),
+            ("reader".into(),shell("if grep -q final item; then echo 'VERDICT: PASS'; else echo 'VERDICT: CHANGES'; fi; echo 'ESCALATE: NO';echo revise_draft"))
+        ].into(),
+        commands:[("lint".into(),shell("test -s item")),("check".into(),shell("grep -q final item"))].into(),
+        ..Policy::default()
+    };
+    let summary =
+        factory::run(&repo, &out, plan, policy, Arc::default(), mpsc::channel().0).unwrap();
+    assert_eq!(summary.status, "succeeded", "{summary:?}");
+    assert_eq!(summary.tasks["edit"].attempts, 2);
+    assert_eq!(summary.tasks["lint"].attempts, 2);
+    assert_eq!(summary.tasks["review"].attempts, 2);
+    assert_eq!(summary.tasks["test"].attempts, 1);
+    factory::verify_run(&out).unwrap();
+}
+
+#[cfg(unix)]
+mod containers {
+    use super::*;
+    fn rules(image: &str, script: &str) -> Policy {
+        let mut settings = Policy {
+            task_timeout: 30.0,
+            run_timeout: 60.0,
+            isolation: Some(json!({"backend":"container","network":"none","image":image})),
+            ..Policy::default()
+        };
+        settings.commands.insert(
+            "worker".into(),
+            vec!["/usr/local/bin/python3".into(), "-c".into(), script.into()],
+        );
+        settings
+    }
+
+    #[test]
+    fn only_pinned_offline_images_and_nonroot_tasks_are_accepted() {
+        let image = format!("example/worker@sha256:{}", "1".repeat(64));
+        let mut settings = rules(&image, "pass");
+        let plan = Plan {
+            tasks: vec![task("container", &[], Value::Null)],
+        };
+        factory::validate(&plan, &settings).unwrap();
+        let other = Plan {
+            tasks: vec![fake("fake", &[], "x", "x")],
+        };
+        assert!(factory::validate(&other, &settings).is_err());
+        let approved = settings.isolation.clone();
+        for (field, invalid) in [
+            ("image", json!("example/worker:latest")),
+            ("image", json!("sha256:123")),
+            (
+                "image",
+                json!(format!("--worker@sha256:{}", "a".repeat(64))),
+            ),
+            ("user", json!("0:1")),
+            ("user", json!("1:0")),
+            ("user", json!("1:1:0")),
+            ("network", json!("host")),
+            ("tmp_mb", json!(-1)),
+            ("cpus", json!(70)),
+            ("memory_mb", json!(0)),
+            ("pids_limit", json!(0)),
+            ("mount", json!("/etc")),
+        ] {
+            settings.isolation = approved.clone();
+            settings.isolation.as_mut().unwrap()[field] = invalid;
+            assert!(factory::validate(&plan, &settings).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local Docker daemon and STH_TEST_CONTAINER_IMAGE with /usr/local/bin/python3"]
+    fn container_sends_stdin_and_collects_only_the_disposable_snapshot() {
+        let image = std::env::var("STH_TEST_CONTAINER_IMAGE").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let out = dir.path().join("run");
+        let script = r#"from pathlib import Path
+import json,sys,os
+request=json.load(sys.stdin)
+assert request["protocol_version"]==1 and request["task"]["id"]=="edit"
+assert os.geteuid()>0 and os.getegid()>0
+assert not Path(".git").exists() and not Path("/var/run/docker.sock").exists()
+assert not any(os.getenv(v) for v in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","GITHUB_TOKEN"))
+assert not [line for line in Path("/proc/net/route").read_text().splitlines()[1:] if line.strip()]
+assert os.statvfs("/").f_flag & os.ST_RDONLY
+assert Path("README.md").read_text()=="committed baseline\n"
+Path("README.md").unlink()
+Path("added.txt").write_text("only from the container\n")
+Path("source.link").symlink_to("added.txt")
+Path(".git").mkdir()
+Path(".git/config").write_text("never import")
+print("updated the example")
+"#;
+        let mut config = rules(&image, script);
+        config.harnesses = std::mem::take(&mut config.commands);
+        let mut job = task("edit", &[], json!("update"));
+        job.runtime = "harness".into();
+        job.access = Some(sth_factory::providers::Access::Edit);
+        let result = execute(&repo, &out, vec![job], config);
+        assert_eq!(result.status, "succeeded", "{result:?}");
+        assert!(result.security_sandbox);
+        assert_eq!(result.source_unchanged, Some(true));
+        factory::verify_run(&out).unwrap();
+        let patch = fs::read_to_string(out.join("tasks/edit/changes.patch")).unwrap();
+        assert!(
+            patch.contains("deleted file")
+                && patch.contains("added.txt")
+                && patch.contains("source.link")
+        );
+        assert!(!patch.contains("never import"));
+        assert!(out.join("worktrees/edit/.git").is_file());
+        assert_eq!(
+            fs::read_to_string(repo.join("README.md")).unwrap(),
+            "committed baseline\n"
+        );
+        fs::write(out.join("tasks/edit/container-control.json"), "{}").unwrap();
+        assert!(factory::verify_run(&out).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a local Docker daemon and STH_TEST_CONTAINER_IMAGE with /usr/local/bin/python3"]
+    fn container_cancel_waits_for_removal() {
+        let image = std::env::var("STH_TEST_CONTAINER_IMAGE").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("stop");
+        let repo = repo(dir.path());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupted = cancel.clone();
+        let run = output.clone();
+        let handle = thread::spawn(move || {
+            factory::run(&repo,&run,Plan{tasks:vec![task("sleep",&[],Value::Null)]},
+                rules(&image,"from pathlib import Path; import time; Path('started').touch(); time.sleep(20)"),
+                interrupted,mpsc::channel().0).unwrap()
+        });
+        let task = output.join("tasks/sleep");
+        let until = Instant::now() + Duration::from_secs(15);
+        while !task.join("isolated-workspace/started").exists()
+            && Instant::now() < until
+            && !handle.is_finished()
+        {
+            thread::sleep(Duration::from_millis(40));
+        }
+        cancel.store(true, Ordering::Relaxed);
+        let result = handle.join().unwrap();
+        assert!(
+            task.join("isolated-workspace/started").is_file(),
+            "{result:?}"
+        );
+        assert_eq!(result.tasks["sleep"].status, "cancelled", "{result:?}");
+        let record: Value =
+            serde_json::from_slice(&fs::read(task.join("container-control.json")).unwrap())
+                .unwrap();
+        let list = Command::new("docker")
+            .args([
+                "container",
+                "ls",
+                "--all",
+                "--quiet",
+                "--filter",
+                &format!("name={}", record["name"].as_str().unwrap()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            list.status.success() && list.stdout.is_empty(),
+            "container still present"
+        );
+    }
 }

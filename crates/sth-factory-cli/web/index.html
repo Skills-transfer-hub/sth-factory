@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+  <title>STH Factory</title>
+  <style nonce="{{NONCE}}">{{STYLE}}</style>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <svg class="logo" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="#42e5b3" d="M2 8 16 1l14 7-14 7z"/>
+        <path fill="#2cbb96" d="m2 12 14 7 14-7v5l-14 7-14-7z"/>
+        <path fill="#a2ffe2" d="m2 21 14 7 14-7v4l-14 7-14-7z"/>
+      </svg>
+      <strong>STH Factory</strong><span id="mode"></span>
+      <div class="tools"><button id="theme"></button><button id="lang"></button><button id="print"></button></div>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Open this report with JavaScript enabled, or use sth-factory review in a terminal.</noscript>
+    <div id="error" role="alert" hidden></div>
+    <div id="app" hidden>
+      <section id="summary"></section>
+      <section id="flow" class="panel">
+        <div class="head"><h2 id="flow-title"></h2><div id="flow-stats"></div></div>
+        <div class="map" id="map"><div id="stages"></div></div>
+      </section>
+      <div class="columns">
+        <section class="panel detail" id="detail" aria-live="polite"></section>
+        <aside>
+          <div class="panel" id="checks"></div>
+          <details class="panel" id="events"><summary></summary><div id="history"></div></details>
+        </aside>
+      </div>
+      <footer></footer>
+    </div>
+  </main>
+  <div id="notice" role="status" hidden></div>
+  <script nonce="{{NONCE}}" type="application/json" id="payload">{{DATA}}</script>
+  <script nonce="{{NONCE}}">{{SCRIPT}}</script>
+</body>
+</html>

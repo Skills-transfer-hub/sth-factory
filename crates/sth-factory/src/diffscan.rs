@@ -83,7 +83,17 @@ fn secret(text: &str) -> Option<&'static str> {
             rest[..label].ends_with("PRIVATE KEY") && rest[label..].starts_with("-----")
         })
     };
-    if run("sk-ant-", "_-") >= 20 {
+    if ["sth_at_", "sth_rt_", "sth_pat_"]
+        .iter()
+        .any(|prefix| run(prefix, "_-") >= 12)
+    {
+        Some("STH token")
+    } else if ["Bearer ", "bearer ", "BEARER "]
+        .iter()
+        .any(|prefix| run(prefix, "._-+/=") >= 16)
+    {
+        Some("bearer credential")
+    } else if run("sk-ant-", "_-") >= 20 {
         Some("Anthropic key")
     } else if run("sk-proj-", "_-") >= 20 || run("sk-", "") >= 20 {
         Some("OpenAI key")
@@ -102,6 +112,11 @@ fn secret(text: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Conservative preflight for text that would leave the worker process.
+pub fn contains_secret(text: &str) -> bool {
+    text.lines().any(|line| secret(line).is_some())
 }
 
 pub fn secrets(diff: &str) -> Vec<String> {
@@ -240,9 +255,126 @@ pub fn weakened_tests(diff: &str) -> Vec<String> {
     found
 }
 
+/// Language-independent hints for the person reviewing the patch. Match
+/// changed lines and filenames, never unchanged hunk context. This is a
+/// heuristic, deliberately independent of what a review worker says.
+pub fn sensitive_changes(diff: &str) -> Vec<&'static str> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        let header = line.starts_with("diff --git ");
+        if header {
+            in_hunk = false;
+        }
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !header && !(in_hunk && line.starts_with(['+', '-'])) {
+            continue;
+        }
+        let text = line.to_ascii_lowercase();
+        if header {
+            if [
+                "/.github/workflows/",
+                "/.gitlab-ci",
+                "/dockerfile",
+                "/compose.y",
+                "/deploy/",
+                "/.circleci/",
+                "/jenkinsfile",
+                ".tf ",
+            ]
+            .iter()
+            .any(|key| text.contains(key))
+            {
+                found.insert("deployment");
+            }
+            if [
+                "/cargo.toml",
+                "/cargo.lock",
+                "/package.json",
+                "lock.json",
+                "/yarn.lock",
+                "lock.yaml",
+                "/pyproject.toml",
+                "/requirements",
+                "/pipfile",
+                "/uv.lock",
+                "/go.mod",
+                "/go.sum",
+                "/pom.xml",
+                ".csproj",
+            ]
+            .iter()
+            .any(|key| text.contains(key))
+            {
+                found.insert("dependencies");
+            }
+            if text.contains(".sql ") {
+                found.insert("database");
+            }
+        }
+        if text.contains('€')
+            || text.contains('£')
+            || text
+                .as_bytes()
+                .windows(2)
+                .any(|s| s[0] == b'$' && s[1].is_ascii_digit())
+        {
+            found.insert("money");
+        }
+        for word in text.split(|c: char| !c.is_alphanumeric()) {
+            match word {
+                "price" | "prices" | "prix" | "tarif" | "amount" | "montant" | "money"
+                | "cents" | "centimes" | "tax" | "taxes" | "vat" | "tva" | "billing"
+                | "payment" | "payments" | "checkout" | "invoice" | "balance" | "refund"
+                | "currency" | "stripe" | "eur" | "usd" => {
+                    found.insert("money");
+                }
+                "auth" | "oauth" | "oauth2" | "login" | "jwt" | "password" | "passwd"
+                | "secret" | "secrets" | "token" | "credentials" | "permission" | "permissions"
+                | "authorize" | "acl" | "rbac" | "sudo" | "chmod" | "chown" => {
+                    found.insert("access");
+                }
+                "email" | "address" | "phone" | "telephone" | "customers" | "customer" | "ssn"
+                | "gdpr" | "rgpd" | "pii" => {
+                    found.insert("personal_data");
+                }
+                "migration" | "migrations" | "alembic" | "flyway" => {
+                    found.insert("database");
+                }
+                _ => {}
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_both_sides_and_paths_but_never_unchanged_lines() {
+        let diff = "diff --git a/.github/workflows/x.yml b/.github/workflows/x.yml\n@@ -1,2 +1,2 @@\n customer address\n-  cents = 89\n+  grant_permission()\ndiff --git a/Cargo.lock b/Cargo.lock\n";
+        assert_eq!(
+            sensitive_changes(diff),
+            ["access", "dependencies", "deployment", "money"]
+        );
+        assert_eq!(
+            sensitive_changes(
+                "diff --git a/migrations/01.sql b/migrations/01.sql\n@@ -1 +1 @@\n+email"
+            ),
+            ["database", "personal_data"]
+        );
+        assert!(
+            sensitive_changes(
+                "diff --git a/centsize.md b/centsize.md\n@@ -1 +1 @@\n+Reroute the taxi"
+            )
+            .is_empty()
+        );
+    }
 
     fn patch(path: &str, removed: &[&str], added: &[&str]) -> String {
         let mut patch = format!(
@@ -270,6 +402,12 @@ mod tests {
             (format!("key = \"{}\"", fake("sk-proj-", 24)), "OpenAI key"),
             (format!("key = \"{}\"", fake("sk-", 24)), "OpenAI key"),
             (format!("token: {}", fake("ghp_", 36)), "GitHub token"),
+            (format!("STH={}", fake("sth_at_", 20)), "STH token"),
+            (format!("STH={}", fake("sth_rt_", 20)), "STH token"),
+            (
+                format!("Authorization: {}", fake("Bearer ", 32)),
+                "bearer credential",
+            ),
             (
                 format!("token: {}", fake("github_pat_", 40)),
                 "GitHub token",

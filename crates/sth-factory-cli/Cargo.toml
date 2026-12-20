@@ -1,0 +1,25 @@
+[package]
+name = "sth-factory-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Run, verify and review local software projects with STH Factory"
+repository = "https://github.com/Skills-transfer-hub/sth-factory"
+
+[[bin]]
+name = "sth-factory"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = { version = "3.4", features = ["termination"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sth-factory.workspace = true
+tempfile.workspace = true
+tiny_http = "0.12"
+ureq = { version = "3.5", default-features = false }
+uuid.workspace = true
