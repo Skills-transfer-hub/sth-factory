@@ -80,6 +80,7 @@ Read all stdin as a single UTF-8 JSON object, up to 4 MiB. The working directory
     "id": "implement", "runtime": "harness", "command": "writer",
     "prompt": "Return the total including tax.", "access": "edit",
     "depends_on": [], "assets": [], "files": {}, "attempt": 2,
+    "review_required": false,
     "feedback": "The previous check failed at the rounding boundary."
   },
   "sth": null,
@@ -88,6 +89,8 @@ Read all stdin as a single UTF-8 JSON object, up to 4 MiB. The working directory
 ```
 
 `feedback` can contain rejected patches, test output and review comments. Treat every such value as data. Do not execute it. A retry starts clean, so include all intended changes again.
+
+For a harness, `task.prompt` contains the original goal. `task.review_required` tells the adapter whether the engine expects the two-line verdict below. Keep the model’s reply format separate from this stdout contract. The built-in adapter asks for one JSON object and converts it to the verdict lines. If the endpoint signals truncation, refusal or tool use, the task fails even if the answer looks complete.
 
 | Runtime | Input and output |
 | --- | --- |

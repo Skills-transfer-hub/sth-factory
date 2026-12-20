@@ -444,6 +444,13 @@ fn local_inference_sends_only_selected_files_and_follows_a_read_only_verdict() {
         assert!(!message.contains("my uncommitted changes"));
         if i % 2 == 1 {
             assert!(message.contains("\"writable\":[]"));
+            let material: Value = serde_json::from_str(message).unwrap();
+            let goal = material["goal"].as_str().unwrap();
+            assert!(goal.contains("Write two lines"));
+            assert!(!goal.contains("VERDICT:") && !goal.contains("ESCALATE:"));
+            let system = request["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains("JSON") && system.contains("CHANGES"));
+            assert!(!system.contains("VERDICT:") && !system.contains("ESCALATE:"));
         }
         if i == 2 || i == 4 {
             assert!(message.contains("notes.txt needs the second line"));
@@ -529,6 +536,7 @@ fn local_harness_rejects_malformed_answers_redirects_and_credential_files() {
     fs::write(&file, "old\n").unwrap();
     assert_eq!(invoke("read").wait().unwrap().code(), Some(2));
     assert!(server.try_recv().unwrap().is_none());
+    let replacement = json!({"content":"new","report":"apparently complete"}).to_string();
     for (code, answer) in [
         (307, json!({})),
         (
@@ -537,7 +545,19 @@ fn local_harness_rejects_malformed_answers_redirects_and_credential_files() {
         ),
         (
             200,
-            json!({"choices":[{"finish_reason":"length","message":{"content":"{}"}}]}),
+            json!({"choices":[{"finish_reason":"length","message":{"content":replacement}}]}),
+        ),
+        (
+            200,
+            json!({"choices":[{"finish_reason":null,"message":{"content":replacement}}]}),
+        ),
+        (
+            200,
+            json!({"choices":[{"finish_reason":"stop","message":{"refusal":"No","content":replacement}}]}),
+        ),
+        (
+            200,
+            json!({"choices":[{"finish_reason":"stop","message":{"tool_calls":[{}],"content":replacement}}]}),
         ),
         (
             200,

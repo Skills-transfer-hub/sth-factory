@@ -2109,6 +2109,15 @@ fn a_review_downstream_of_a_read_only_check_still_requires_a_verdict() {
     assert_eq!(summary.tasks["lint"].attempts, 2);
     assert_eq!(summary.tasks["review"].attempts, 2);
     assert_eq!(summary.tasks["test"].attempts, 1);
+    for (id, prompt, required) in [
+        ("edit", "update the file", false),
+        ("review", "check it", true),
+    ] {
+        let path = out.join("tasks").join(id).join("runtime.input.json");
+        let request: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(request["task"]["prompt"], prompt);
+        assert_eq!(request["task"]["review_required"], required);
+    }
     factory::verify_run(&out).unwrap();
 }
 

@@ -415,7 +415,10 @@ pub(super) fn finish(
                     };
                     let review = queue.graph.review(task, i);
                     let mut task = task.clone();
-                    if review {
+                    // Native agents write the two verdict lines themselves. A
+                    // harness has its own output adapter (e.g. JSON → Markdown),
+                    // so give it the original goal and a separate review flag.
+                    if review && task.runtime == "agent" {
                         task.prompt.push_str(REVIEW_FORMAT);
                     }
                     let brief = Brief {

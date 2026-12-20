@@ -1379,6 +1379,7 @@ impl ContextRun<'_> {
                     json!({"protocol_version":1,"task":task,"sth":context,"trust":TRUST});
                 if task.runtime == "harness" {
                     payload["task"]["attempt"] = json!(attempt);
+                    payload["task"]["review_required"] = json!(review);
                     if let Some(feedback) = &brief.feedback {
                         payload["task"]["feedback"] = json!(feedback);
                     }

@@ -290,7 +290,7 @@ impl Model {
         let attempt = task["attempt"].as_u64().unwrap_or(1);
         let single = self.edit.len() == 1;
         let system = if self.review {
-            r#"Review these files against the goal. Reply with only one JSON object: {"verdict":"PASS","escalate":false,"report":"what was checked"}. Use CHANGES for a required fix and identify the file and problem. Set escalate to true for sensitive changes including money, authentication, user data or deployments even when correct. You cannot edit files or run commands."#
+            r#"You are a read-only code reviewer. Compare the actual file contents to the goal. Check concrete inputs and boundary cases, allowing equivalent implementations. Only request changes for a specific defect, a missing requirement or insufficient evidence. No tools or edits. Return ONLY a JSON object with three fields in this order: "escalate" (boolean, true for financial calculations, auth, personal data, permissions, dependencies or deployment, even when correct), "report" (one sentence under 40 words naming the file and what you checked or a counterexample), "verdict" (string, PASS if correct, CHANGES otherwise)."#
         } else if single {
             r#"Replace the single writable file. Return ONLY a JSON object with two string fields: {"content":"the complete new source code","report":"one short sentence"}. Preserve interfaces, formatting and useful computations. Avoid trailing whitespace. No other fields or text. Preserve any parts of the last attempt that passed the checks."#
         } else {
@@ -353,9 +353,23 @@ impl Model {
                 .read_to_vec()?,
         )?;
         let choice = &reply["choices"][0];
+        // A syntactically valid prefix must never count as a completed edit
+        // or verdict. Some local endpoints omit finish_reason altogether.
+        if let Some(reason) = choice.get("finish_reason") {
+            if reason == "length" {
+                bail!(
+                    "model response reached its token limit; ask for a smaller change or a shorter report"
+                );
+            }
+            ensure!(reason == "stop", "model response did not complete");
+        }
+        let message = &choice["message"];
         ensure!(
-            choice["finish_reason"].as_str().is_none_or(|v| v == "stop"),
-            "model response did not complete"
+            message["refusal"].is_null()
+                && message["function_call"].is_null()
+                && (message["tool_calls"].is_null()
+                    || message["tool_calls"].as_array().is_some_and(Vec::is_empty)),
+            "expected plain model output without a refusal or tool calls"
         );
         let answer = choice["message"]["content"]
             .as_str()
