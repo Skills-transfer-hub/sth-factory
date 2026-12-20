@@ -1,0 +1,19 @@
+[package]
+name = "sth-factory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local task orchestration, review, recovery and evidence for Git projects"
+repository = "https://github.com/Skills-transfer-hub/sth-factory"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
+sha2.workspace = true
+process-wrap.workspace = true
+directories.workspace = true
+url = "2.5"
