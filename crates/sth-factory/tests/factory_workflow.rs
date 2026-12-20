@@ -900,6 +900,7 @@ fn agent_tasks_run_the_selected_cli_connection_with_the_user_account() {
         "if [ \"$1\" = -p ] && [ \"$2\" != --output-format ]; then prompt=\"$2\"; else prompt=$(cat); fi\n\
          case \"$prompt\" in *FAIL*) echo refused >&2; exit 3;; esac\n\
          case \"$prompt\" in *EXPIRED*) printf '{\"type\":\"result\",\"is_error\":true,\"result\":\"Failed to authenticate. Run `claude auth login` to sign in again\"}\\n'; exit 1;; esac\n\
+         case \"$*\" in *--tools*) printf '%s\\n' \"$*\"; printf '{\"result\":\"%s\"}\\n' \"$(printf '%s\\n' \"$prompt\" | tail -n 1)\"; exit 0;; esac\n\
          mkdir -p .sth-evidence && printf png > .sth-evidence/proof.png && printf x > .sth-evidence/notes.txt && ln -s /etc/hosts .sth-evidence/link.png\n\
          printf '%s\\n' \"$*\" > args.txt\n\
          printf '%s\\n' \"$HOME\" > home.txt\n\
@@ -1047,7 +1048,7 @@ fn agent_tasks_run_the_selected_cli_connection_with_the_user_account() {
         read("by-claude", "args.txt")
             .contains("--settings {\"permissions\":{\"deny\":[\"Read(**/.env)\"")
     );
-    assert!(read("by-reviewer", "args.txt").contains(
+    assert!(fs::read_to_string(output.join("tasks/by-reviewer/runtime.stdout")).unwrap().contains(
         "--tools Read,Grep,Glob,ToolSearch --settings {\"permissions\":{\"deny\":[\"Read(**/.env)\""
     ));
     assert!(
@@ -1056,9 +1057,10 @@ fn agent_tasks_run_the_selected_cli_connection_with_the_user_account() {
         )
     );
     assert!(!output.join("tasks/manual/report.md").exists());
-    assert_eq!(
-        read("by-reviewer", "answer.txt"),
-        "Signale chaque bug avec fichier:ligne.\n"
+    assert!(
+        fs::read(output.join("tasks/by-reviewer/delta.patch"))
+            .unwrap()
+            .is_empty()
     );
     assert!(read("by-kimi", "args.txt").starts_with("-p You are one task of an STH Factory run"));
     assert!(read("by-kimi", "args.txt").contains("## Understood"));
@@ -1788,4 +1790,241 @@ fn agents_clone(agents: &BTreeMap<String, factory::Agent>) -> BTreeMap<String, f
             )
         })
         .collect()
+}
+
+#[test]
+fn evidence_is_checked_before_resume_and_export_including_transitive_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let output = dir.path().join("receipts");
+    let summary = execute(
+        &repo,
+        &output,
+        vec![
+            fake("a", &[], "a.txt", "alpha"),
+            fake("b", &["a"], "b.txt", "bravo"),
+            fake("c", &["b"], "c.txt", "charlie"),
+        ],
+        policy(),
+    );
+    assert_eq!(summary.status, "succeeded");
+    assert_eq!(summary.tasks["c"].inputs.len(), 2);
+    let patch = factory::verified_patch(&output, "c").unwrap();
+    assert!(String::from_utf8_lossy(&patch).contains("+alpha"));
+    assert!(factory::verified_patch(&output, "../c").is_err());
+    let config = output.join("policy.json");
+    let original = fs::read(&config).unwrap();
+    fs::write(&config, b"{}").unwrap();
+    assert!(
+        factory::verify_run(&output)
+            .unwrap_err()
+            .to_string()
+            .contains("policy changed")
+    );
+    fs::write(&config, original).unwrap();
+    let changed = output.join("tasks/a/delta.patch");
+    fs::write(&changed, b"foreign patch").unwrap();
+    assert!(
+        factory::verified_patch(&output, "c")
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
+    );
+    fs::remove_file(output.join("summary.json")).unwrap();
+    let before = fs::read(output.join("events.jsonl")).unwrap();
+    assert!(
+        factory::resume(&output, Controls::default(), mpsc::channel().0)
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
+    );
+    assert_eq!(fs::read(output.join("events.jsonl")).unwrap(), before);
+    assert_eq!(factory::inspect_run(&output).unwrap().status, "interrupted");
+}
+
+#[test]
+fn a_supervisor_lease_and_the_original_wall_clock_budget_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let output = dir.path().join("lease");
+    execute(
+        &repo,
+        &output,
+        vec![fake("a", &[], "a.txt", "alpha")],
+        policy(),
+    );
+    fs::remove_file(output.join("summary.json")).unwrap();
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(output.join("run.lock"))
+        .unwrap();
+    lease.try_lock().unwrap();
+    assert!(factory::inspect_run(&output).unwrap().supervisor_active);
+    assert!(
+        factory::resume(&output, Controls::default(), mpsc::channel().0)
+            .unwrap_err()
+            .to_string()
+            .contains("supervisor")
+    );
+    drop(lease);
+    let path = output.join("base.json");
+    let mut setup: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    setup["started_at"] = json!(1.0);
+    fs::write(path, setup.to_string()).unwrap();
+    assert!(
+        factory::resume(&output, Controls::default(), mpsc::channel().0)
+            .unwrap_err()
+            .to_string()
+            .contains("budget")
+    );
+}
+
+#[test]
+fn duplicate_names_and_mismatched_runtime_fields_never_start() {
+    let mut bad = fake("one", &[], "a.txt", "test");
+    bad.agent = Some(String::new());
+    assert!(factory::validate(&Plan { tasks: vec![bad] }, &policy()).is_err());
+    for name in ["ONE", "nul", "Com1", "..", ""] {
+        let tasks = vec![fake("one", &[], "", ""), fake(name, &[], "", "")];
+        assert!(
+            factory::validate(&Plan { tasks }, &policy()).is_err(),
+            "{name}"
+        );
+    }
+    let tasks = vec![
+        fake("one", &[], "", ""),
+        fake("two", &["one", "one"], "", ""),
+    ];
+    assert!(factory::validate(&Plan { tasks }, &policy()).is_err());
+}
+
+#[cfg(unix)]
+fn shell(script: &str) -> Vec<String> {
+    vec!["/bin/sh".into(), "-c".into(), script.into()]
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_review_and_check_redo_the_exact_same_generation_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let output = dir.path().join("aggregate");
+    let plan = serde_json::from_value(json!({"tasks":[
+        {"id":"fix","runtime":"harness","command":"write","prompt":"write a file"},
+        {"id":"audit","runtime":"harness","command":"review","prompt":"inspect","access":"read","depends_on":["fix"]},
+        {"id":"test","runtime":"check","command":"test","depends_on":["fix"]},
+        {"id":"ship","runtime":"check","command":"ship","depends_on":["test","audit"]}
+    ]})).unwrap();
+    let policy = Policy {
+        workers:2,
+        max_attempts:2,
+        harnesses:[
+            ("write".into(),shell(r#"input=$(cat); case "$input" in *needs_alpha*needs_beta*|*needs_beta*needs_alpha*) echo corrected > item;; *) echo draft > item;; esac; echo "updated item""#)),
+            ("review".into(),shell(r#"sleep 0.6; if grep -q corrected item; then echo 'VERDICT: PASS'; else echo 'VERDICT: CHANGES'; fi; echo 'ESCALATE: YES'; echo 'needs_alpha'"#)),
+        ].into(),
+        commands:[
+            ("test".into(),shell("grep -q corrected item || { echo needs_beta; exit 1; }")),
+            ("ship".into(),shell("grep -q corrected item")),
+        ].into(),
+        ..Policy::default()
+    };
+    let summary = factory::run(
+        &repo,
+        &output,
+        plan,
+        policy,
+        Arc::default(),
+        mpsc::channel().0,
+    )
+    .unwrap();
+    assert_eq!(summary.status, "succeeded", "{summary:#?}");
+    for name in ["fix", "audit", "test"] {
+        assert_eq!(summary.tasks[name].attempts, 2);
+    }
+    assert_eq!(summary.tasks["ship"].attempts, 1);
+    assert_eq!(
+        summary.tasks["audit"].inputs["fix"],
+        summary.tasks["fix"].delta_sha256.as_ref().unwrap().as_str()
+    );
+    assert!(factory::verify_run(&output).is_ok());
+    fs::write(
+        output.join("tasks/audit/report.md"),
+        "VERDICT: PASS\nESCALATE: NO",
+    )
+    .unwrap();
+    assert!(
+        factory::verify_run(&output)
+            .unwrap_err()
+            .to_string()
+            .contains("report.md changed")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_output_is_not_trusted_even_on_exit_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let plan = serde_json::from_value(json!({"tasks":[
+        {"id":"verify","runtime":"check","command":"write"},
+        {"id":"reader","runtime":"harness","access":"read","command":"write","prompt":"read only"}
+    ]}))
+    .unwrap();
+    let command = shell("echo modified > item; echo done");
+    let policy = Policy {
+        commands: [("write".into(), command.clone())].into(),
+        harnesses: [("write".into(), command)].into(),
+        ..Policy::default()
+    };
+    let summary = factory::run(
+        &repo,
+        &dir.path().join("read"),
+        plan,
+        policy,
+        Arc::default(),
+        mpsc::channel().0,
+    )
+    .unwrap();
+    for task in summary.tasks.values() {
+        assert_eq!(task.status, "failed");
+        assert!(task.error.as_deref().unwrap().contains("read-only"));
+        assert!(task.patch_sha256.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_runtime_retry_cannot_also_grant_an_extra_feedback_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let output = dir.path().join("bound");
+    let plan = serde_json::from_value(json!({"tasks":[
+        {"id":"change","runtime":"harness","command":"worker","prompt":"change"},
+        {"id":"test","runtime":"check","command":"fail","depends_on":["change"]}
+    ]}))
+    .unwrap();
+    let script = format!(
+        "if ! test -f '{0}'; then touch '{0}'; exit 3; fi; echo updated > item; echo done",
+        dir.path().join("second").display()
+    );
+    let policy = Policy {
+        max_attempts: 2,
+        commands: [("fail".into(), shell("exit 7"))].into(),
+        harnesses: [("worker".into(), shell(&script))].into(),
+        ..Policy::default()
+    };
+    let summary = factory::run(
+        &repo,
+        &output,
+        plan,
+        policy,
+        Arc::default(),
+        mpsc::channel().0,
+    )
+    .unwrap();
+    assert_eq!(summary.status, "failed");
+    assert_eq!(summary.tasks["test"].attempts, 1);
+    assert_eq!(summary.tasks["change"].attempts, 2);
+    assert!(!output.join("tasks/change/attempt-2").exists());
 }
