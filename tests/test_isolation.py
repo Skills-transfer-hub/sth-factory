@@ -27,7 +27,7 @@ class IsolationTests(unittest.TestCase):
         execution = prepare_execution({'backend': 'local'}, ['/usr/bin/true'], self.worktree, self.folder, self.environment)
         self.assertFalse(execution.security_sandbox)
         self.assertEqual(execution.argv, ['/usr/bin/true'])
-        self.assertEqual(execution.cwd, self.worktree)
+        self.assertEqual(execution.cwd, self.worktree.resolve())
         execution.collect()
         execution.cleanup()
         self.assertFalse(probe({'backend': 'local'})['security_sandbox'])

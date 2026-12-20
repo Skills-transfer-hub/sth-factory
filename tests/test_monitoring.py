@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from monitoring import InspectionError, review, status
+from monitoring import InspectionError, checked_directory, review, status
 
 
 class MonitoringTests(unittest.TestCase):
@@ -63,6 +63,13 @@ class MonitoringTests(unittest.TestCase):
         os.symlink(target, self.run / 'tasks/external')
         with self.assertRaises(InspectionError):
             review(self.run, 'external')
+
+    def test_temporary_roots_keep_rejecting_links_below_the_system_alias(self):
+        self.assertTrue(checked_directory(self.run).samefile(self.run))
+        alias = self.root / 'linked-run'
+        alias.symlink_to(self.run, target_is_directory=True)
+        with self.assertRaises(InspectionError):
+            checked_directory(alias / 'tasks')
 
     def test_partial_last_event_does_not_break_live_status(self):
         with (self.run / 'events.jsonl').open('a') as stream:

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import time
 
 METADATA_LIMIT = 1024 * 1024
@@ -18,6 +19,13 @@ class InspectionError(ValueError):
 
 def checked_directory(path):
     directory = Path(path).absolute()
+    # macOS exposes its system temporary roots through /var and /tmp. Only
+    # canonicalize those fixed system aliases, never links in operator data.
+    if sys.platform == 'darwin' and directory.parts[1:2] in {('var',), ('tmp',)}:
+        prefix = Path('/', directory.parts[1])
+        target = Path('/private', directory.parts[1])
+        if prefix.resolve() == target:
+            directory = target / directory.relative_to(prefix)
     for component in [*reversed(directory.parents), directory]:
         if component.is_symlink():
             raise InspectionError('symlink directories are not inspectable')
