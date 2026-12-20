@@ -1,0 +1,6 @@
+{
+  "name": "sth-factory-browser-check",
+  "private": true,
+  "scripts": { "test": "node review.mjs" },
+  "devDependencies": { "playwright": "1.66.1" }
+}

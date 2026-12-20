@@ -11,21 +11,10 @@ dépendantes, leur exécution parallèle, la vérification indépendante, les li
 et les résultats à relire. Le produit commun doit permettre de suivre une
 demande jusqu'à un changement validé, puis de reprendre le travail existant.
 
-Le portage Rust est développé dans une branche séparée de STH Code. La version
-Python et les fichiers d'origine restent conservés. Leur présence ne suffit
-pas à déclarer une parité fonctionnelle : chaque contrat doit être implémenté
-et testé dans la nouvelle application.
+La version 0.8.0 propose un [moteur Rust autonome](../crates/sth-factory) et son [CLI](../crates/sth-factory-cli). STH Code Community embarque les trois mêmes composants, dont l’adaptateur DSH. La copie des sources se vérifie octet par octet. Le plan, le lancement, la vérification des preuves et le rapport fonctionnent sans application graphique.
 
-Premiers contrats portés : plan de tâches, dépendances, commandes autorisées,
-copies Git indépendantes, patchs, limites, annulation et résultats. La reprise
-durable, les réessais, les conteneurs et le bridge d'assets STH de cette version
-Python restent à porter. Les options encore absentes sont refusées explicitement.
+Les tests couvrent les dépendances, les tentatives, les avis de revue, la reprise après interruption, les budgets, le pont local STH et les copies Git. Les commandes et les harness peuvent aussi utiliser le bac à sable macOS ou Linux et des conteneurs Docker locaux hors ligne. Les CLI des fournisseurs conservent leurs propres autorisations.
 
-La livraison visée comprend `sth-code.exe` sous Windows, une application `.app`
-sous macOS et des exécutables Linux. Les paquets et leurs tests doivent être
-produits sur chaque système ; un build local Mac ne constitue pas une preuve
-Windows ou Linux.
+La [version Python v2](../README-python.md) reste disponible dans ce dépôt. Son état SQLite, son cockpit et ses commandes GitHub suivent leurs propres contrats. Le CLI Rust ne migre pas ses exécutions. Ne réutilise pas les dossiers de sortie entre les deux moteurs.
 
-Le code public de Factory reste sous sa licence actuelle. Cette convergence
-ne modifie pas automatiquement la visibilité des autres dépôts STH ni les
-droits de la mascotte Buddy.
+Le parcours documenté dans [le guide du harness](HARNESS.md) se termine par un patch ou une branche locale sur demande. Les essais multiplateformes et les limites sont décrits avec chaque livraison.

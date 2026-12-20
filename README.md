@@ -1,86 +1,76 @@
-# STH Factory — version locale v2
+# STH Factory
 
-> **Direction du projet — 4 novembre 2026 :** le moteur de Factory est en cours
-> d'intégration à la réécriture Rust de **STH Code**, pour une application commune
-> Windows, macOS et Linux. Cette version Python reste disponible et sert de
-> référence de comportement pendant le portage. Voir [le plan de convergence](docs/RUST-CONVERGENCE.md).
+[Français](README.fr.md) · [Harness guide](docs/HARNESS.md) · [Local model lab](examples/local-model/README.md) · [Contributing](CONTRIBUTING.md) · [Trust and data](SECURITY.md)
 
-Orchestrateur open source indépendant des agents et fournisseurs (Python 3.12+, Git, Linux/POSIX), sous MIT. Il planifie des tâches, conserve leur état SQLite, produit des patchs et propose un cockpit local de revue. Aucun agent, modèle, SDK fournisseur ou backend privé STH Code n'est obligatoire. Aucun merge, push ou déploiement automatique.
+Take a Git commit through parallel changes, independent tests and a review. Inspect every attempt. Keep the patch you approve. Your checkout stays where you left it.
 
-L'objectif est de suivre un parcours vérifiable : **demande → tâches → travail des agents → tests → patch à relire**. Le harness (par exemple DeepSeek Harness, Codex ou Claude Code) fournit les outils au modèle ; la Factory coordonne le travail, ses dépendances et ses preuves. Elle peut servir à STH ou à un autre dépôt Git.
+**0.8.0 · Rust · MIT**
 
-Le cockpit affiche la durée de la dernière session et du dernier essai de chaque tâche. Ces mesures rendent le travail visible ; un gain de performance du logiciel demande son propre benchmark avant/après. Le [pilote proposé pour STH](docs/PILOT.md) applique cette distinction aux deux références du projet.
-
-Source publique : [Skills-transfer-hub/sth-factory](https://github.com/Skills-transfer-hub/sth-factory). Pour essayer sans compte IA, avec Python 3.12+ et Git installés :
+A standalone CLI, the engine used by STH Code Community, and an adapter for external harnesses. The demo needs Git and runs offline. No account, API key, Python installation or paid service is required for the CLI.
 
 ```sh
-git clone https://github.com/Skills-transfer-hub/sth-factory.git
-cd sth-factory
-python3.12 demo.py --output ../sth-factory-demo
-python3.12 factory.py serve --runs-root ../sth-factory-demo --port 8765
+# From the source directory, with rustup and Git installed
+cargo run --locked --bin sth-factory -- demo --output ../factory-tour
 ```
 
-Choisir un dossier de démo neuf et ouvrir le lien complet imprimé par le serveur. La démo utilise des processus déterministes, pas un modèle.
+Open `../factory-tour/review.html` in a browser. If you have the prebuilt binary, run `./sth-factory demo` or `.\sth-factory.exe demo` and open the printed path.
 
-Buddy 3D accompagne les états réellement observés du run sélectionné, avec animations officielles, pause et préférence de réduction des mouvements. **Le code est MIT ; les visuels, animations et modèle Buddy restent à droits réservés**, copiés et distribués avec cette factory sur autorisation spécifique de STH. Voir [provenance et droits](docs/BUDDY-3D.md) et `THIRD_PARTY_NOTICES.md`. Cette autorisation n'accorde pas une licence générale sur la mascotte.
+![STH Factory review with the five-task shipping example](docs/images/factory.png)
 
-Le cœur échange un contrat JSON versionné avec des processus configurés par l'opérateur. Des adaptateurs facultatifs de commande générique, Codex, Claude et [DeepSeek Harness](docs/DEEPSEEK.md) sont fournis, sans préférence fournisseur. La conformité est éprouvée avec deux implémentations distinctes Python et Node. Ce sont des processus déterministes ; aucun modèle réel n'a été validé. STH fournit seulement des assets via son bridge optionnel.
+## What should I look for?
 
-La v2 ajoute l'isolation Docker optionnelle réellement testée, une reprise durable avec réessais explicites et bornés, `init`/`doctor` pour Python et Node, `status`/`review`, un cockpit local en lecture seule et la préparation de PR. La création d'un brouillon est une opération distincte, uniquement sur demande, sans push.
+The demo runs real processes on a disposable Git repository. The two workers are scripted. One writes the customer guide. The other sets a free-shipping threshold one cent too high.
 
-Validation : [89 tests réussis avec STH et Docker réels](evidence/v2/VALIDATION.md). Les résultats du MVP v1 sont conservés séparément dans `evidence/VALIDATION.md`.
+1. Select **boundaries** and attempt **#1**. The €50 order still pays the delivery fee. A failing command returns that diagnostic to the worker.
+2. Select **shipping** and compare attempts. The worker starts from a fresh copy. The second boundary check passes.
+3. Open **acceptance**. Its cumulative patch includes code and documentation. The review still flags the pricing decision for a human.
+4. Inspect the original `source/README.md` and `source/notes.txt`. The uncommitted note and the untracked file are still there.
 
-Validation locale du 4 novembre 2026 après ajout de DeepSeek et des durées : suite de 120 tests, dont 115 réussis et 5 intégrations optionnelles ignorées ; démo complète et cockpit vérifiés. Le vrai CLI DeepSeek a produit un patch puis passé une validation indépendante avec un fournisseur simulé sur localhost ([détails](docs/DEEPSEEK.md)). Aucun modèle réel, coût fournisseur ou gain de performance STH n'a encore été mesuré.
+The HTML file works on its own. Switch language or theme, inspect a diff and save a patch. Use `--metadata-only` to omit code, comments and logs from a new report.
+
+## Use it on your own project
+
+Install the CLI from this checkout or put the unpacked binary on your PATH.
 
 ```sh
-python3 factory.py init --destination /tmp/project-config --template python
-python3 factory.py doctor --repo /chemin/projet --policy /tmp/project-config/operator-policy.json
-python3 factory.py run --repo /chemin/projet --output /tmp/factory-runs/run-1 \
-  --plan /tmp/project-config/plan.json --policy /tmp/project-config/operator-policy.json
-python3 factory.py status --run-dir /tmp/factory-runs/run-1
-python3 factory.py review --run-dir /tmp/factory-runs/run-1
-python3 factory.py serve --runs-root /tmp/factory-runs --port 8765
+cargo install --locked --path crates/sth-factory-cli
+cd /path/to/your/git-project
+sth-factory doctor
+sth-factory init --destination ../project-rules
+sth-factory plan --config ../project-rules
 ```
 
-Le cockpit reste local : le lancer n'est pas un déploiement. Son URL contient une capacité temporaire à ne pas publier. Documentation : [QUICKSTART](docs/QUICKSTART.md), [RUNTIME-CONTRACT](docs/RUNTIME-CONTRACT.md), [ISOLATION](docs/ISOLATION.md), [DURABILITY](docs/DURABILITY.md), [COCKPIT](docs/COCKPIT.md), [GITHUB](docs/GITHUB.md).
+Read `plan.json` and `policy.json` before executing. The default plan runs the detected tests on **committed HEAD**. Use trusted projects only. Project commands run as your user by default. On supported macOS or Linux systems add `--sandbox` to `init` to require the OS sandbox. [Docker checks](docs/HARNESS.md#offline-containers) are also available on Unix.
 
 ```sh
-python3 -m unittest discover -s tests -v
-python3 demo.py --output /tmp/sth-factory-demo
-# Avec un CLI STH installé et vérifié :
-STH_BIN=/absolute/path/sth python3 -m unittest discover -s tests -v
-python3 demo.py --output /tmp/sth-factory-real-demo --sth /absolute/path/sth
+sth-factory run --config ../project-rules --output ../project-run
+sth-factory verify --run-dir ../project-run
+sth-factory report --run-dir ../project-run --output ../project-review.html
 ```
 
-Utiliser un nouveau répertoire de sortie à chaque exécution. La démonstration crée un dépôt jetable, préserve des modifications humaines, lance deux tâches indépendantes, réunit leurs patchs dans une troisième et vérifie un calcul utilisant les deux modules produits. Avec `--sth`, un asset de bibliothèque est créé **dans le dépôt jetable**, puis lu par le vrai bridge et transmis au processus déterministe. Sans `--sth`, ce chemin STH est explicitement absent.
+Choose fresh output paths. If no tests are detected, you can [author a policy](docs/HARNESS.md#write-a-plan) or start with a model and add your own checks.
 
-Une exécution réelle de cette démonstration a réussi avec **STH Alpha 0.2.44**, pas seulement avec un mock. Les [preuves et limites](evidence/VALIDATION.md) distinguent cette validation de l'exécution d'un modèle.
+| Goal | Entry point |
+| --- | --- |
+| Test a local model on a small, deliberately broken project | [Run the lab](examples/local-model/README.md) |
+| Attach a local STH reference to a single worker | [Library entries and digests](docs/HARNESS.md#sth-library) |
+| Use an existing provider account | [CLI profiles and team members](docs/HARNESS.md#provider-clis) |
+| Plug in an editor, script or reviewer of your own | [Version 1 stdin contract](docs/HARNESS.md#worker-protocol) |
+| Follow a long run or recover after a crash | [Supervision and recovery](docs/HARNESS.md#supervision-and-recovery) |
+| Export a reviewed patch or prepare a local branch | [Human handoff](docs/HARNESS.md#human-handoff) |
+| Embed the engine in Rust | [Library example](docs/HARNESS.md#rust-library) |
 
-Pour lancer un plan déjà préparé :
+## What the engine guarantees
 
-```sh
-python3 factory.py plan --plan plan.json --policy operator-policy.json
-python3 factory.py run --plan plan.json --policy operator-policy.json \
-  --repo /absolute/path/repository --output /absolute/path/new-run \
-  --sth /absolute/path/sth --cancel-file /absolute/path/cancel-marker
-```
+- Resolves task dependencies and imports each upstream change once. Conflicts stay visible. A failed gate can reopen its upstream writer and invalidate stale descendants within a fixed budget.
+- Keeps a private run directory, attempt history, inputs, logs and SHA-256 receipts. `verify` checks consistency. A local digest cannot authenticate a malicious owner of the run directory.
+- Accepts fixed argument lists from the operator. Provider CLIs keep their own credentials and permissions. Always inspect the exact commands and [trust boundaries](SECURITY.md).
+- Leaves branch creation to an explicit command with the reviewed digest. The Rust CLI has no automatic push, merge, pull request or deployment step.
 
-Le dossier de sortie doit être hors du dépôt source. Le plan et la politique produits par `demo.py` sont des exemples exécutables : `run/plan.json` et `run/policy.json`. La politique doit être relue et conservée par l'opérateur, hors du contrôle des agents ; elle autorise des argv complets avec exécutables absolus. Le plan référence leurs noms, jamais une commande shell. Les champs `prompt`, les assets et le dépôt sont des données non fiables. Leur contenu ne donne aucun droit.
+## Build and contribute
 
-La politique contrôle `workers`, `max_tasks`, `max_attempts` (1 à 3), `task_timeout`, `run_timeout`, `max_output_bytes`, `commands` et le backend `isolation`. Les réessais demandent `resume --retry-task ID` ; ils ne sont jamais déclenchés par les sorties des agents. Le budget global du run n'est pas remis à zéro lors d'une reprise. Les consommations facultatives sont déclaratives : aucun budget financier fournisseur n'est imposé. Les modifications d'une tentative sont archivées avant un nouvel essai.
+The workspace pins Rust 1.99.1 and `Cargo.lock`. Run `cargo test --workspace --locked`. Start at [CONTRIBUTING.md](CONTRIBUTING.md) for platform checks, packaging and optional live tests.
 
-Le CLI Codex de l'hôte indique une session ChatGPT existante, mais le runtime reçoit un HOME neuf et n'en hérite pas : le probe dans cet environnement répond `Not logged in`. Aucun credential n'est créé ou copié. L'authentification de développement dans le runtime et l'accès d'un agent isolé à un modèle distant restent à configurer ; le backend Docker impose actuellement `network=none`.
+The [complete repository](https://github.com/Skills-transfer-hub/sth-factory) also preserves the Python v2 implementation in `README-python.md`. Its SQLite runs, cockpit and separately licensed historical artwork stay outside the standalone Rust source archive.
 
-Voir [l'architecture et les contrats](ARCHITECTURE.md) et [les frontières de sécurité](SECURITY.md) avant d'ajouter un runtime. **Un worktree n'est pas une sandbox de sécurité.** Les tests déterministes sont exécutables sur la machine locale ; un agent traitant du code hostile exige une isolation système indépendante.
-
-### Atelier visuel : une tâche, un Buddy
-
-Le cockpit affiche un poste par tâche réelle, y compris les tâches parallèles. Les Buddies au travail s’animent avec les rendus 3D officiels ; attente, succès et erreur ont une pose propre. Les états individuels, dépendances, logs et patchs viennent du moteur. Recherche, filtres et pagination de 24 postes limitent le rendu des gros lots. Le code reste agnostique aux agents, STH est facultatif ; les visuels Buddy conservent leurs droits réservés. Voir [le contrat visuel](docs/FACTORY-VIEW.md) et [la provenance](docs/BUDDY-3D.md).
-
-Validation visuelle facultative (Playwright + Chromium), 31 tâches et 3 processus simultanés :
-
-```sh
-python3 examples/validate_factory_floor.py --output /tmp/factory-floor-proof
-```
-
-Ce scénario utilise des processus déterministes, aucun modèle IA. Le cockpit reste local et en lecture seule.
+[MIT](LICENSE) for this project. Retain the [Rust copyright notice](crates/sth-factory/LICENSE) and the bundled dependency notices. Models, provider tools, accounts and trademarks have separate terms.

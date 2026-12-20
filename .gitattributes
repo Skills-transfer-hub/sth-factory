@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.webp binary
+*.png binary
+*.icns binary
+*.ico binary
+*.ttf binary
+*.woff2 binary
+# Preserve upstream licence files exactly as recorded in SOURCES.json.
+scripts/rust/notices/windows-gnu/COPYING* -text -whitespace

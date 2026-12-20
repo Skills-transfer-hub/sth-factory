@@ -1,19 +1,37 @@
-# Frontières de confiance
+# Security and privacy
 
-Ce MVP est destiné aux commandes relues et aux tests de développement sur des dépôts sans secrets. Il ne contient aucun mécanisme d'auto-merge, de publication ou de déploiement.
+This document covers the Rust engine and CLI. In a checkout that includes the historical Python edition, see `SECURITY-python.md` for its separate trust model.
 
-La v2 propose deux modes : `local` conserve les limites ci-dessous ; `container` ajoute une frontière décrite dans [ISOLATION.md](docs/ISOLATION.md), éprouvée par de vrais tests Docker. Le conteneur est nonroot mais le daemon disponible est rootful ; le noyau est partagé et le snapshot n'a pas de quota disque strict. Le réseau est coupé. L'état durable, les preuves, les credentials, le miroir Git et le socket Docker ne sont pas montés.
+## Report a problem privately
 
-Le cockpit est lié à `127.0.0.1`, en lecture seule, protégé par une capacité temporaire, sans CORS ouvert ni endpoint d'exécution. Les logs sont insérés comme texte, jamais comme HTML. GitHub prépare une demande locale ; créer un brouillon exige l'action distincte `github-draft --request-draft`, revalide les preuves et n'effectue aucun push, merge ou déploiement. Aucun brouillon réel n'a été créé lors des tests.
+Use the repository's private vulnerability reporting channel if enabled. Otherwise ask a maintainer for a private channel without disclosing details in a public issue. Include the version, platform, expected behavior and a minimal synthetic example. Never attach credentials, actual run directories, private patches or logs from customer projects.
 
-Les worktrees isolent le contenu Git et l'index des tâches, pas les permissions du système. Ils partagent le miroir de la factory, le même utilisateur, les ports et le réseau de l'hôte. Une commande peut lire ou modifier d'autres dossiers accessibles, lancer ses propres commandes ou altérer les preuves d'une autre tâche. Le test `test_worktree_is_not_security_sandbox` écrit volontairement un marqueur hors du worktree dans un dossier temporaire pour prouver cette limite. L'empreinte source peut détecter certaines altérations ; elle ne les empêche pas.
+## Decide what to trust
 
-La liste d'argv autorisés contrôle **le lancement initial uniquement**. Les instructions textuelles données au runtime ne sont pas un contrôle technique de permissions. Ni les issues, le dépôt, les sorties de processus ni les assets STH ne peuvent élargir la politique opérateur. Garder la politique et les exécutables relus hors du contrôle des tâches. Une sandbox externe est nécessaire avant de traiter un dépôt ou un agent hostile : identité et filesystem séparés, miroir et preuves hors de portée, réseau filtré, quotas CPU/mémoire/disque et supervision indépendante.
+The local operator, Git installation, executables, toolchains, OS account, local daemon, configuration directory and machine are trusted. A project can contain code executed by tests, dependency managers, build hooks and agents. Review it before granting access.
 
-Le processus reçoit un environnement minimal, sans héritage des tokens ni du HOME utilisateur. Cela réduit les fuites accidentelles ; cela n'empêche pas un processus sous le même UID de lire des fichiers de l'hôte. Ne jamais monter des secrets de production dans cet environnement. Les requêtes, assets et logs peuvent contenir des informations sensibles : ne pas les publier automatiquement.
+Keep operator files outside the repository. Use absolute paths to reviewed programs. Do not copy credentials into prompts, team instructions, JSON files or command arguments. Inspect profiles again before resuming. Keep the worktree and run directory inaccessible to other users.
 
-Les budgets bornent les tâches et le temps. Les processus Git et runtimes sont surveillés par polling ; les interruptions peuvent dépasser leur échéance de l'intervalle de polling et du temps d'arrêt système. Le seuil de sortie est vérifié par polling (10–20 ms) et peut être dépassé entre deux contrôles : ce n'est pas un quota disque strict. Les limites ne couvrent pas les autres fichiers produits par une commande. SIGKILL est envoyé au groupe de processus, y compris après une sortie normale ; un descendant qui crée sa propre session peut y échapper. Un superviseur système est nécessaire pour les quotas et l'annulation forte.
+| Mode | Scope and residual risk |
+| --- | --- |
+| Local | A private working copy, minimal environment and task home reduce accidental changes. A child still has the operator's OS permissions. |
+| System sandbox | On macOS `sandbox-exec` and on Linux bubblewrap constrain check, command and harness processes. Selected executable folders, Git data and toolchains can be readable. Linux needs usable namespaces. A requested boundary fails closed when unavailable. No Windows sandbox is claimed. |
+| Container | Unix hosts with a local Docker socket and an installed digest-pinned Linux image. Network off, nonroot user, read-only root, limits on CPU, memory, process count and temporary space. Host disk use is not hard-capped. A rootful daemon or shared kernel remains a trust boundary. |
+| Provider CLI | Existing accounts and provider-specific permissions apply, including filesystem and network access. The command sandbox does not cover these processes. Usage can be billed. |
+| Local model | The built-in client uses loopback HTTP with no proxy or redirect. The server sees selected text and feedback. A server may log, forward data or execute its own extensions. Trust it first. |
 
-Le faux runtime refuse traversées de chemins, chemins absolus, `.git` et symlinks. Ce contrôle ne protège pas contre une autre commande hostile concurrente effectuant des courses sur le filesystem. Le miroir est indépendant du dépôt source, mais les tâches partagent ses métadonnées. Les sous-modules ne sont pas initialisés, les filtres Git utilisateur ne sont pas fournis et les modifications ignorées ne sont pas exportées.
+The `network` and `harness_network` options on a system sandbox allow process networking, with no destination firewall. The generated local model policy gives network access to the harness and keeps checks offline. Avoid adding untrusted harnesses to that policy. Container policies support only `network: "none"`.
 
-Les défaillances restent visibles dans les preuves ; les worktrees ne sont ni supprimés de force ni réutilisés. Aucun nettoyage destructif automatique. Pour un nettoyage manuel, vérifier le dossier d'exécution créé par la factory et conserver les preuves nécessaires.
+A read-only check rejects a Git-visible change after the process runs. Outside a strong execution boundary this cannot prevent the process from reading secrets, making external requests, touching other files or leaving ignored output. Run untrusted projects only in a dedicated isolated environment. The controller's wall clock, captured-output threshold and process cleanup are best effort. A detached process or orphaned container can require independent investigation after a crash.
+
+## Handle evidence as private
+
+- Runs may hold repository contents and history, environment-dependent paths, STH references, requests, worker reports, diagnostics, screenshots and Git patches. Keep run folders out of source control and shared drives.
+- The project library lives at `.sth/local/code/library.json`. Keep it out of Git. Selecting `--asset` grants the worker its full body. Workers can quote it in patches or reports, and a provider can send it to an external service. Verify the plan and project identity first.
+- Reports can include code and natural-language comments. Logs are opt-in. Metadata-only mode still includes identifiers, timestamps, status, hashes and counts. Check the actual file before sharing.
+- Secret detection and test-change warnings are heuristics. They can miss credentials or flag benign source. No report is automatically safe to publish.
+- An HTML monitor URL grants read access to a single run until the process exits. Keep it private. The server binds to loopback and accepts read-only requests.
+- SHA-256 receipts detect inconsistent files. Anyone with sufficient write access to the whole evidence directory can replace data and receipts together. Preserve an independently reviewed patch digest when authorizing a local branch.
+- Cancellation and failed runs remain visible. A successful task from a failed run may have missed critical checks. Review the failed gate before choosing any recovery option.
+
+The project includes no private keys or model credentials. Published artifacts should have an independent release authorization, license review and platform verification. A checksum delivered next to an archive alone does not establish publisher identity.

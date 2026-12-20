@@ -1,0 +1,81 @@
+name: STH Factory checks
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config bubblewrap
+      - name: Prepare Windows fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = Join-Path (Split-Path (Split-Path (Get-Command git.exe).Source)) 'bin\sh.exe'
+          if (!(Test-Path -LiteralPath $bin)) { throw "Git for Windows sh.exe not found" }
+          $short = Join-Path $env:SystemDrive "sth-$env:GITHUB_RUN_ID"
+          New-Item -ItemType Directory -Path $short -Force | Out-Null
+          "STH_TEST_GIT_SH=$bin" >> $env:GITHUB_ENV
+          "TEMP=$short" >> $env:GITHUB_ENV
+          "TMP=$short" >> $env:GITHUB_ENV
+      - name: Check pinned toolchain and formatting
+        run: |
+          rustup show
+          rustc --version
+          git --version
+          cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test engine and protocols
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export STH_REQUIRE_SANDBOX=1; fi
+          cargo test --locked --workspace --no-fail-fast
+      - run: python -m unittest discover -s scripts/rust -p 'test_*.py' -v
+      - run: cargo build --locked --workspace --release
+      - name: Run a full Factory demo and check the evidence
+        run: |
+          mkdir -p dist
+          target/release/sth-factory demo --output dist/sample
+          target/release/sth-factory verify --run-dir dist/sample/run
+      - name: Rehearse packaging
+        run: python scripts/rust/package_cli.py --output dist/native
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check reports in Chromium
+        if: runner.os == 'Linux'
+        working-directory: scripts/web
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps chromium --only-shell
+          npm test
