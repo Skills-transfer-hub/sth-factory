@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -37,7 +38,7 @@ class CrashResumeTests(test_factory.FactoryFixture, unittest.TestCase):
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 if marker.exists():
-                    with sqlite3.connect(output / 'state.sqlite3') as database:
+                    with closing(sqlite3.connect(output / 'state.sqlite3')) as database:
                         row = database.execute('SELECT pid,identity FROM processes WHERE task=?', ('slow',)).fetchone()
                     if row:
                         runtime_pid, identity = row
@@ -56,7 +57,7 @@ class CrashResumeTests(test_factory.FactoryFixture, unittest.TestCase):
             self.assertEqual(recovered['tasks']['check']['status'], 'blocked')
             result = runner.resume(retry_tasks=['slow'])
             self.assertEqual(result['status'], 'succeeded', result)
-            with sqlite3.connect(output / 'state.sqlite3') as database:
+            with closing(sqlite3.connect(output / 'state.sqlite3')) as database:
                 records = dict(database.execute('SELECT id,attempts FROM tasks'))
             self.assertEqual(records, {'quick': 1, 'slow': 2, 'check': 1})
         finally:

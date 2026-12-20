@@ -28,6 +28,23 @@ class Interrupted(FactoryError):
         super().__init__(status)
 
 
+def reap_group(process):
+    """Reap the leader and stop any children still in its private session."""
+    try:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except PermissionError:
+            # macOS can return EPERM for a group containing only a zombie.
+            # Reap it before retrying. Propagate a real denial on live children.
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=2)
+            os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
 def validate(plan, policy):
     if not isinstance(plan, dict) or not isinstance(policy, dict):
         raise FactoryError('plan and policy must be JSON objects')
@@ -152,11 +169,7 @@ class Factory:
                 stdout.seek(0)
                 return stdout.read()
             finally:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                reap_group(process)
                 if self.state:
                     self.state.forget_process(process.pid)
 
@@ -218,12 +231,7 @@ class Factory:
                 if process.returncode:
                     raise FactoryError(f'{label} exited {process.returncode}')
             finally:
-                # Also terminate surviving children when the parent exits normally.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                reap_group(process)
                 if self.state:
                     self.state.forget_process(process.pid)
         return stdout_path.read_bytes()

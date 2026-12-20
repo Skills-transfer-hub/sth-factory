@@ -146,7 +146,30 @@ class RealContainerTests(unittest.TestCase):
             host_marker = root / 'host-marker'
             host_marker.write_text('secret-marker')
             spec = {'backend': 'container', 'image': os.environ['STH_TEST_CONTAINER_IMAGE']}
-            script = "import json,os,socket; from pathlib import Path; assert os.getuid()!=0; assert not Path('/workspace/.git').exists(); assert not Path(%r).exists(); assert os.statvfs('/').f_flag & os.ST_RDONLY; assert len(socket.if_nameindex())==1; assert Path('/sys/fs/cgroup/pids.max').read_text().strip()=='128'; assert Path('/sys/fs/cgroup/memory.max').read_text().strip()=='536870912'; assert all(not os.environ.get(name) for name in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY')); Path('result.json').write_text(json.dumps({'uid':os.getuid(),'git_hidden':True,'root_readonly':True,'network_none':True,'pids_max':128,'memory_max':536870912}))" % str(host_marker)
+            script = """
+import json, os, socket
+from pathlib import Path
+assert os.getuid() != 0
+assert not Path('/workspace/.git').exists()
+assert not Path(%r).exists()
+assert os.statvfs('/').f_flag & os.ST_RDONLY
+# Linux can expose inactive tunnel devices in an empty network namespace.
+# Check the actual IFF_UP flag and routes, including IPv6.
+interfaces = [name for _, name in socket.if_nameindex()]
+assert 'lo' in interfaces
+for name in interfaces:
+    flags = int((Path('/sys/class/net') / name / 'flags').read_text(), 16)
+    assert name == 'lo' or not (flags & 1), ('unexpected active interface', name)
+for route in Path('/proc/net/route').read_text().splitlines()[1:]:
+    assert route.split()[0] == 'lo', route
+if Path('/proc/net/ipv6_route').is_file():
+    for route in Path('/proc/net/ipv6_route').read_text().splitlines():
+        assert route.split()[-1] == 'lo', route
+assert Path('/sys/fs/cgroup/pids.max').read_text().strip() == '128'
+assert Path('/sys/fs/cgroup/memory.max').read_text().strip() == '536870912'
+assert all(not os.environ.get(name) for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'))
+Path('result.json').write_text(json.dumps({'uid':os.getuid(),'git_hidden':True,'root_readonly':True,'network_none':True,'pids_max':128,'memory_max':536870912}))
+""" % str(host_marker)
             execution = prepare_execution(spec, ['/usr/local/bin/python3', '-c', script], worktree, folder, {'PATH': os.defpath})
             try:
                 result = subprocess.run(execution.argv, cwd=execution.cwd, env=execution.env, input=b'', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)

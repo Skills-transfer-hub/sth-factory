@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from factory import Factory, FactoryError, validate
+from factory import Factory, FactoryError, reap_group, validate
 
 
 def git(root, *args):
@@ -38,6 +38,17 @@ class FactoryFixture:
 
 
 class FactoryTests(FactoryFixture, unittest.TestCase):
+
+    def test_finished_process_group_is_reaped_without_hiding_real_errors(self):
+        process = mock.Mock(pid=1234)
+        process.poll.return_value = 0
+        with mock.patch('factory.os.killpg', side_effect=[PermissionError(), ProcessLookupError()]):
+            reap_group(process)
+        process.wait.assert_called_once()
+        process.kill.assert_not_called()
+        with mock.patch('factory.os.killpg', side_effect=PermissionError()):
+            with self.assertRaises(PermissionError):
+                reap_group(process)
 
     def test_dag_integration_and_human_changes_preserved(self):
         (self.repo / 'human.txt').write_text('human edit\n')
@@ -123,6 +134,8 @@ class FactoryTests(FactoryFixture, unittest.TestCase):
                     result = runner.run({'tasks': [{'id': 'a', 'runtime': 'command', 'command': 'process'}]})
                 expected = {'timeout': 'timed_out', 'cancel': 'cancelled', 'output': 'failed'}[mode]
                 self.assertEqual(result['tasks']['a']['status'], expected)
+                if mode == 'output':
+                    self.assertIn('output limit exceeded', result['tasks']['a']['error'])
                 self.root.joinpath('run').rename(self.root / ('done-' + mode))
                 cancel.unlink(missing_ok=True)
 
