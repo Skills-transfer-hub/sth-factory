@@ -311,6 +311,9 @@ impl Model {
             // local chat templates discard consecutive messages of the same role.
             material["rejected_attempt"] = json!(record);
         }
+        // Workspace dependencies can enable serde_json/preserve_order.
+        // Object order changes the actual token stream seen by a local model.
+        material.sort_all_objects();
         let mut content = material.to_string();
         if attempt > 1 && !self.review {
             let strategy = if feedback.is_some() {
@@ -326,7 +329,8 @@ impl Model {
             content.push_str(&format!("\nAttempt {attempt}. {strategy} {reminder}"));
         }
         messages.push(json!({"role":"user","content":content}));
-        let body = json!({"model":self.model,"temperature":if self.review || attempt<3 {0.0}else{0.2},"stream":false,"max_tokens":if self.review {768} else {4096},"messages":messages});
+        let mut body = json!({"model":self.model,"temperature":if self.review || attempt<3 {0.0}else{0.2},"stream":false,"max_tokens":if self.review {768} else {4096},"messages":messages});
+        body.sort_all_objects();
         let mut response = loopback(300)
             .post(format!(
                 "http://127.0.0.1:{}/v1/chat/completions",

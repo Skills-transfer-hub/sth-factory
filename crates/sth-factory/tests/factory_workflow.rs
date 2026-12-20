@@ -2114,7 +2114,10 @@ fn a_review_downstream_of_a_read_only_check_still_requires_a_verdict() {
         ("review", "check it", true),
     ] {
         let path = out.join("tasks").join(id).join("runtime.input.json");
-        let request: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let wire = fs::read(path).unwrap();
+        let mut request: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        request.sort_all_objects();
+        assert_eq!(wire, serde_json::to_vec(&request).unwrap());
         assert_eq!(request["task"]["prompt"], prompt);
         assert_eq!(request["task"]["review_required"], required);
     }

@@ -120,7 +120,7 @@ impl ContextRun<'_> {
             return Ok(Value::Null);
         }
         let bridge = self.policy.sth.as_ref().context("missing STH bridge")?;
-        let context = match bridge {
+        let mut context = match bridge {
             SthBridge::Project { project_items } => {
                 library::selected(self.repo, project_items, &task.assets)?
             }
@@ -150,6 +150,8 @@ impl ContextRun<'_> {
                 responses(&stdout, &task.assets)?
             }
         };
+        // Match the exact STH object sent to harnesses in both builds.
+        context.sort_all_objects();
         let encoded = serde_json::to_vec(&context)?;
         ensure!(
             encoded.len() <= 3 * 1024 * 1024,

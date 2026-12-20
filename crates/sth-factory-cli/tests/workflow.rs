@@ -351,7 +351,11 @@ fn local_inference_sends_only_selected_files_and_follows_a_read_only_verdict() {
             assert_eq!(req.url(), "/v1/chat/completions");
             assert_eq!(req.method(), &tiny_http::Method::Post);
             assert!(!req.headers().iter().any(|h| h.field.equiv("Authorization")));
-            let request: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            let mut wire = Vec::new();
+            req.as_reader().read_to_end(&mut wire).unwrap();
+            let mut request: Value = serde_json::from_slice(&wire).unwrap();
+            request.sort_all_objects();
+            assert_eq!(wire, serde_json::to_vec(&request).unwrap());
             requests.push(request);
             let result = json!({"choices":[{"finish_reason":"stop","message":{"content":answer.to_string()}}],
                 "usage":{"prompt_tokens":42,"completion_tokens":12}});
@@ -438,6 +442,12 @@ fn local_inference_sends_only_selected_files_and_follows_a_read_only_verdict() {
         assert_eq!(request["stream"], false);
         assert!(request.get("tools").is_none());
         let message = request["messages"][1]["content"].as_str().unwrap();
+        // The serialized user message is itself model input. Keep the
+        // nested STH items in stable order, including on feedback retries.
+        let material = message.lines().next().unwrap();
+        let mut sorted: Value = serde_json::from_str(material).unwrap();
+        sorted.sort_all_objects();
+        assert_eq!(material, sorted.to_string());
         assert!(message.contains("Keep it short."));
         assert!(!message.contains("UNSELECTED-REFERENCE"));
         assert_eq!(message.contains("PRIVATE EDIT RULE"), i % 2 == 0);

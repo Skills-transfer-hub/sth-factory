@@ -1384,6 +1384,9 @@ impl ContextRun<'_> {
                         payload["task"]["feedback"] = json!(feedback);
                     }
                 }
+                // The CLI and the desktop must send the same bytes even if
+                // another workspace member enables serde_json/preserve_order.
+                payload.sort_all_objects();
                 let request = serde_json::to_vec(&payload)?;
                 ensure!(
                     request.len() <= 4 * 1024 * 1024,
